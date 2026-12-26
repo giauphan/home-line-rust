@@ -38,7 +38,7 @@ pub fn load_dotenv() {
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     if !key.is_empty() && env::var_os(key).is_none() {
                         // Safe here: called once at startup before spawning threads.
-                        unsafe { env::set_var(key, val) };
+                        env::set_var(key, val);
                     }
                 }
             }

@@ -9,6 +9,7 @@ on:
 jobs:
   build:
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
@@ -28,6 +29,8 @@ jobs:
 
       - name: Build static Linux binary (headless)
         if: runner.os == 'Linux'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
         run: cargo build --release --target ${{ matrix.target }} -p relay-entry-rs
 
       - name: Build Windows binaries (relay + Desktop GUI)

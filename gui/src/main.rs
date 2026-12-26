@@ -625,7 +625,7 @@ impl ManagerApp {
                         .cloned()
                         .collect::<Vec<_>>()
                         .join("\n");
-                    ui.output_mut(|o| o.copied_text = all);
+                    ui.ctx().copy_text(all);
                 }
             });
         });
@@ -724,7 +724,7 @@ fn install_system_fonts(ctx: &egui::Context) {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system_ui".to_owned(),
-                egui::FontData::from_owned(bytes),
+                Arc::new(egui::FontData::from_owned(bytes)),
             );
             fonts
                 .families
