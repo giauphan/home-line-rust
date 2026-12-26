@@ -1,0 +1,24 @@
+# Podman Quadlet (rootless, daemonless container managed by systemd --user)
+# Place at: ~/.config/containers/systemd/relay-entry-rs.container
+# Then run: systemctl --user daemon-reload && systemctl --user start relay-entry-rs
+
+[Unit]
+Description=free-home-line relay-entry-rs (Podman rootless)
+After=network-online.target
+
+[Container]
+Image=localhost/relay-entry-rs:latest
+ContainerName=relay-entry-rs
+PublishPort=3000:3000
+EnvironmentFile=%h/.config/relay-entry-rs/relay.env
+ReadOnly=true
+NoNewPrivileges=true
+DropCapability=ALL
+PodmanArgs=--memory=64m
+
+[Service]
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

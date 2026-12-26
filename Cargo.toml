@@ -1,0 +1,28 @@
+[workspace]
+members = [".", "gui"]
+default-members = ["."]
+resolver = "2"
+
+[package]
+name = "relay-entry-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of free-home-line relay-entry (VLESS-over-WS with hedged dialing, warm TLS pool, and self-heal watchdog)"
+
+[dependencies]
+axum = { version = "0.8", features = ["ws"] }
+bytes = "1"
+futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true

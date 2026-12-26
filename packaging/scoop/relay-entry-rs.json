@@ -1,0 +1,25 @@
+{
+    "version": "0.1.0",
+    "description": "Portable Rust VLESS-over-WS relay entry for free-home-line (no Docker)",
+    "homepage": "https://github.com/YOUR_USER/relay-entry-rs",
+    "license": "MIT",
+    "architecture": {
+        "64bit": {
+            "url": "https://github.com/YOUR_USER/relay-entry-rs/releases/download/v0.1.0/relay-entry-rs-windows-amd64.zip",
+            "hash": "REPLACE_WITH_SHA256_AFTER_RELEASE"
+        }
+    },
+    "bin": [
+        "bin\\relay-entry-rs.exe"
+    ],
+    "persist": [
+        "relay.env"
+    ],
+    "post_install": [
+        "if (-not (Test-Path \"$persist_dir\\relay.env\")) { Copy-Item \"$dir\\relay.env.example\" \"$persist_dir\\relay.env\" }",
+        "Write-Host \"Edit $persist_dir\\relay.env (set CONFIG_URL), then run: relay-entry-rs\""
+    ],
+    "notes": [
+        "Clean remove everything (including config): scoop uninstall relay-entry-rs --purge"
+    ]
+}

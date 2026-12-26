@@ -1,0 +1,44 @@
+# Full-sandbox systemd SYSTEM unit (optional, requires sudo on Linux VPS).
+# Runs with DynamicUser + strict filesystem isolation (container-like, 0 MB daemon overhead).
+# Install:
+#   sudo cp packaging/systemd-system.service /etc/systemd/system/relay-entry-rs.service
+#   sudo install -Dm755 bin/relay-entry-rs /usr/local/bin/relay-entry-rs
+#   sudo install -Dm600 relay.env /etc/relay-entry-rs.env
+#   sudo systemctl daemon-reload && sudo systemctl enable --now relay-entry-rs
+# Uninstall cleanly:
+#   sudo systemctl disable --now relay-entry-rs
+#   sudo rm -f /etc/systemd/system/relay-entry-rs.service /usr/local/bin/relay-entry-rs /etc/relay-entry-rs.env
+#   sudo systemctl daemon-reload
+
+[Unit]
+Description=free-home-line relay-entry-rs (sandboxed)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+EnvironmentFile=/etc/relay-entry-rs.env
+ExecStart=/usr/local/bin/relay-entry-rs
+Restart=always
+RestartSec=2
+
+# Container-grade sandboxing with zero container daemon overhead
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+MemoryMax=64M
+
+[Install]
+WantedBy=multi-user.target
