@@ -1,8 +1,8 @@
 [package]
 name = "relay-manager"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "Self-contained single-EXE Windows desktop manager & embedded relay for free-home-line (egui, no Electron, no Docker)"
+description = "Self-contained single-EXE Windows desktop manager with embedded HTTP/SOCKS5 proxy & VLESS relay for free-home-line (egui, no Electron, no Docker)"
 
 [dependencies]
 eframe = "0.29"

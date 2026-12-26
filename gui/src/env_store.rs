@@ -133,6 +133,10 @@ pub fn save_local_lines(path: &Path, list: &[EditableLine]) -> Result<(), String
 pub struct RelayConfig {
     pub mode: ConfigMode,
     pub port: String,
+    pub local_http_port: String,
+    pub local_socks_port: String,
+    pub allow_lan: bool,
+    pub active_line: String,
     pub remote_config_url: String,
     pub config_token: String,
     pub dial_timeout_ms: String,
@@ -154,6 +158,10 @@ impl Default for RelayConfig {
         Self {
             mode: ConfigMode::LocalUi,
             port: "3000".to_string(),
+            local_http_port: "10809".to_string(),
+            local_socks_port: "10808".to_string(),
+            allow_lan: false,
+            active_line: String::new(),
             remote_config_url: String::new(),
             config_token: String::new(),
             dial_timeout_ms: "45000".to_string(),
@@ -194,6 +202,18 @@ impl RelayConfig {
 
         if let Some(v) = map.get("PORT") {
             cfg.port = v.clone();
+        }
+        if let Some(v) = map.get("LOCAL_HTTP_PORT") {
+            cfg.local_http_port = v.clone();
+        }
+        if let Some(v) = map.get("LOCAL_SOCKS_PORT") {
+            cfg.local_socks_port = v.clone();
+        }
+        if let Some(v) = map.get("ALLOW_LAN") {
+            cfg.allow_lan = v != "0" && v.to_lowercase() != "false";
+        }
+        if let Some(v) = map.get("ACTIVE_LINE") {
+            cfg.active_line = v.clone();
         }
         if let Some(v) = map.get("CONFIG_URL") {
             if v.starts_with("http://") || v.starts_with("https://") {
@@ -258,6 +278,12 @@ impl RelayConfig {
         let mut out = String::new();
         out.push_str("# Managed by Free Home Line Manager\n");
         out.push_str(&format!("PORT={}\n", self.port.trim()));
+        out.push_str(&format!("LOCAL_HTTP_PORT={}\n", self.local_http_port.trim()));
+        out.push_str(&format!("LOCAL_SOCKS_PORT={}\n", self.local_socks_port.trim()));
+        out.push_str(&format!("ALLOW_LAN={}\n", if self.allow_lan { 1 } else { 0 }));
+        if !self.active_line.trim().is_empty() {
+            out.push_str(&format!("ACTIVE_LINE={}\n", self.active_line.trim()));
+        }
         out.push_str(&format!("CONFIG_URL={config_url}\n"));
         if !self.config_token.trim().is_empty() {
             out.push_str(&format!("CONFIG_TOKEN={}\n", self.config_token.trim()));
@@ -300,6 +326,10 @@ impl RelayConfig {
 
         Arc::new(Settings {
             port: self.port.trim().parse().unwrap_or(3000),
+            local_http_port: self.local_http_port.trim().parse().unwrap_or(10809),
+            local_socks_port: self.local_socks_port.trim().parse().unwrap_or(10808),
+            allow_lan: self.allow_lan,
+            active_line: self.active_line.trim().to_string(),
             config_url,
             config_host,
             config_token: self.config_token.trim().to_string(),

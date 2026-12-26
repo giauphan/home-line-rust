@@ -12,7 +12,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, RwLock};
 
 use crate::env_store::{
     generate_uuid_v4, load_local_lines, resolve_root_dir, save_local_lines, ConfigMode,
@@ -33,6 +33,7 @@ enum Tab {
 #[derive(Default)]
 struct AsyncStatus {
     local_check: String,
+    proxy_ip_check: String,
     action_msg: String,
 }
 
@@ -40,6 +41,7 @@ struct EmbeddedRelay {
     rt: tokio::runtime::Runtime,
     shutdown_tx: Option<oneshot::Sender<()>>,
     running: Arc<AtomicBool>,
+    active_line: Arc<RwLock<String>>,
     logs: LogBuffer,
 }
 
@@ -54,6 +56,7 @@ impl EmbeddedRelay {
             rt,
             shutdown_tx: None,
             running: Arc::new(AtomicBool::new(false)),
+            active_line: Arc::new(RwLock::new(String::new())),
             logs,
         }
     }
@@ -71,22 +74,34 @@ impl EmbeddedRelay {
         self.running.store(true, Ordering::SeqCst);
 
         let running = self.running.clone();
+        let active_line = self.active_line.clone();
         let logs = self.logs.clone();
         let port = settings.port;
+        let http_p = settings.local_http_port;
+        let socks_p = settings.local_socks_port;
         let source = settings.config_url.clone();
+        let initial_line = settings.active_line.clone();
 
         push_log(
             &logs,
-            format!("[relay] starting on 0.0.0.0:{port} (config: {source})"),
+            format!("[relay] starting HTTP:{http_p} SOCKS5:{socks_p} VLESS:{port} (config: {source})"),
         );
 
         self.rt.spawn(async move {
-            let res = relay_entry_rs::run_server(settings, false, rx).await;
+            *active_line.write().await = initial_line;
+            let res = relay_entry_rs::run_server(settings, active_line, false, rx).await;
             running.store(false, Ordering::SeqCst);
             match res {
                 Ok(()) => push_log(&logs, "[relay] stopped cleanly"),
                 Err(e) => push_log(&logs, format!("[err] {e}")),
             }
+        });
+    }
+
+    fn set_active_line(&self, id: String) {
+        let active = self.active_line.clone();
+        self.rt.spawn(async move {
+            *active.write().await = id;
         });
     }
 
@@ -177,6 +192,37 @@ impl ManagerApp {
         self.save_all();
         let settings = self.cfg.to_server_settings(&self.lines_path);
         self.relay.start(settings);
+    }
+
+    fn trigger_proxy_ip_check(&self) {
+        let http_port = self.cfg.local_http_port.trim().to_string();
+        let state = self.async_state.clone();
+        let logs = self.logs.clone();
+        state.lock().unwrap().proxy_ip_check = "Testing via HTTP proxy...".to_string();
+
+        thread::spawn(move || {
+            let proxy_url = format!("http://127.0.0.1:{http_port}");
+            let t0 = Instant::now();
+            let res = reqwest::Proxy::all(&proxy_url)
+                .and_then(|p| {
+                    reqwest::blocking::Client::builder()
+                        .proxy(p)
+                        .timeout(Duration::from_secs(15))
+                        .build()
+                })
+                .and_then(|c| c.get("https://api.bringyour.com/my-ip-info").send())
+                .and_then(|r| r.text());
+            let msg = match res {
+                Ok(body) => {
+                    let compact: String = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                    let trimmed: String = compact.chars().take(120).collect();
+                    format!("OK ({} ms): {trimmed}", t0.elapsed().as_millis())
+                }
+                Err(e) => format!("Failed: {e}"),
+            };
+            push_log(&logs, format!("[proxy-test] {msg}"));
+            state.lock().unwrap().proxy_ip_check = msg;
+        });
     }
 
     fn trigger_local_check(&self) {
@@ -294,6 +340,9 @@ impl ManagerApp {
                     self.start_relay();
                 }
                 ui.separator();
+                if ui.button(s.btn_test_proxy_ip).clicked() {
+                    self.trigger_proxy_ip_check();
+                }
                 if ui.button(s.btn_test_local).clicked() {
                     self.trigger_local_check();
                 }
@@ -302,15 +351,59 @@ impl ManagerApp {
 
         ui.add_space(8.0);
 
-        let (local_check, action_msg) = {
+        let (local_check, proxy_ip_check, action_msg) = {
             let st = self.async_state.lock().unwrap();
-            (st.local_check.clone(), st.action_msg.clone())
+            (
+                st.local_check.clone(),
+                st.proxy_ip_check.clone(),
+                st.action_msg.clone(),
+            )
         };
+        let host_disp = if self.cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        let http_addr = format!("http://{host_disp}:{}", self.cfg.local_http_port.trim());
+        let socks_addr = format!("socks5h://{host_disp}:{}", self.cfg.local_socks_port.trim());
 
         egui::Grid::new("dash_grid")
             .num_columns(2)
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
+                ui.strong(s.lbl_http_proxy);
+                ui.horizontal(|ui| {
+                    ui.monospace(&http_addr);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(http_addr.clone());
+                    }
+                    if ui.small_button(s.btn_copy_curl).clicked() {
+                        ui.ctx().copy_text(format!(
+                            "curl.exe -x \"http://127.0.0.1:{}\" https://api.bringyour.com/my-ip-info",
+                            self.cfg.local_http_port.trim()
+                        ));
+                    }
+                });
+                ui.end_row();
+
+                ui.strong(s.lbl_socks_proxy);
+                ui.horizontal(|ui| {
+                    ui.monospace(&socks_addr);
+                    if ui.small_button("Copy").clicked() {
+                        ui.ctx().copy_text(socks_addr.clone());
+                    }
+                });
+                ui.end_row();
+
+                ui.strong(s.lbl_active_line);
+                let active_label = if self.cfg.active_line.is_empty() {
+                    self.lines.first().map(|l| l.id.as_str()).unwrap_or("—")
+                } else {
+                    self.cfg.active_line.as_str()
+                };
+                ui.strong(active_label);
+                ui.end_row();
+
+                ui.strong(s.btn_test_proxy_ip);
+                ui.label(if proxy_ip_check.is_empty() { "—" } else { &proxy_ip_check });
+                ui.end_row();
+
                 ui.strong(s.lbl_mode);
                 ui.label(match self.cfg.mode {
                     ConfigMode::LocalUi => s.mode_local,
@@ -355,17 +448,29 @@ impl ManagerApp {
                         ui.strong("");
                         ui.end_row();
 
+                        let mut select_line_id: Option<String> = None;
                         for item in &self.lines {
                             ui.label(&item.id);
                             ui.monospace(&item.path);
                             ui.monospace(format!("{}:{}", item.ur_host, item.ur_port));
-                            if ui.small_button(s.btn_copy_vless).clicked() {
-                                let uri = item.vless_uri(&self.cfg.port);
-                                ui.ctx().copy_text(uri);
-                                self.async_state.lock().unwrap().action_msg =
-                                    format!("Copied VLESS URI for {}", item.id);
-                            }
+                            ui.horizontal(|ui| {
+                                if ui.small_button(s.btn_use_line).clicked() {
+                                    select_line_id = Some(item.id.clone());
+                                }
+                                if ui.small_button(s.btn_copy_vless).clicked() {
+                                    let uri = item.vless_uri(&self.cfg.port);
+                                    ui.ctx().copy_text(uri);
+                                    self.async_state.lock().unwrap().action_msg =
+                                        format!("Copied VLESS URI for {}", item.id);
+                                }
+                            });
                             ui.end_row();
+                        }
+                        if let Some(id) = select_line_id {
+                            self.cfg.active_line = id.clone();
+                            self.relay.set_active_line(id.clone());
+                            self.async_state.lock().unwrap().action_msg =
+                                format!("Active proxy line switched to {id}");
                         }
                     });
             });
@@ -452,6 +557,18 @@ impl ManagerApp {
                     .num_columns(2)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
+                        ui.label(s.lbl_http_proxy);
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.local_http_port).desired_width(120.0));
+                        ui.end_row();
+
+                        ui.label(s.lbl_socks_proxy);
+                        ui.add(egui::TextEdit::singleline(&mut self.cfg.local_socks_port).desired_width(120.0));
+                        ui.end_row();
+
+                        ui.label(s.lbl_allow_lan);
+                        ui.checkbox(&mut self.cfg.allow_lan, s.chk_enabled);
+                        ui.end_row();
+
                         ui.label(s.lbl_port);
                         ui.add(egui::TextEdit::singleline(&mut self.cfg.port).desired_width(120.0));
                         ui.end_row();

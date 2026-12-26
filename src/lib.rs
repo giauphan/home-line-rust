@@ -1,5 +1,6 @@
 pub mod config;
 pub mod dial;
+pub mod local_proxy;
 pub mod pool;
 pub mod vless;
 pub mod watchdog;
@@ -19,6 +20,7 @@ use tokio::sync::{oneshot, RwLock};
 
 use crate::config::{spawn_config_refresher, LineMap, Settings};
 use crate::dial::Dialer;
+use crate::local_proxy::{run_http_proxy, run_socks5_proxy};
 use crate::pool::{build_tls_connector, WarmPool};
 use crate::watchdog::Watchdog;
 
@@ -52,11 +54,10 @@ async fn route_handler(
     (StatusCode::OK, Html(INDEX_HTML)).into_response()
 }
 
-/// Run the VLESS-over-WS relay server until `shutdown` resolves.
-/// When `exit_on_selfheal` is true (headless mode), self-heal triggers `std::process::exit(1)`.
-/// When false (embedded GUI mode), self-heal logs the warning without terminating the desktop window.
+/// Run VLESS-over-WS + optional local HTTP & SOCKS5 proxy servers until `shutdown` resolves.
 pub async fn run_server(
     settings: Arc<Settings>,
+    active_line_id: Arc<RwLock<String>>,
     exit_on_selfheal: bool,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<(), String> {
@@ -94,6 +95,42 @@ pub async fn run_server(
     // Idle self-probe feeding the degrade watchdog.
     let probe_handle = dialer.spawn_self_probe(lines.clone());
 
+    let bind_ip = if settings.allow_lan {
+        [0, 0, 0, 0]
+    } else {
+        [127, 0, 0, 1]
+    };
+
+    // Local HTTP/HTTPS proxy (e.g. 127.0.0.1:10809)
+    let http_proxy_handle = if settings.local_http_port > 0 {
+        let lines_c = lines.clone();
+        let active_c = active_line_id.clone();
+        let dialer_c = dialer.clone();
+        let port = settings.local_http_port;
+        Some(tokio::spawn(async move {
+            if let Err(e) = run_http_proxy(bind_ip, port, lines_c, active_c, dialer_c).await {
+                eprintln!("{e}");
+            }
+        }))
+    } else {
+        None
+    };
+
+    // Local SOCKS5 proxy (e.g. 127.0.0.1:10808)
+    let socks_proxy_handle = if settings.local_socks_port > 0 {
+        let lines_c = lines.clone();
+        let active_c = active_line_id.clone();
+        let dialer_c = dialer.clone();
+        let port = settings.local_socks_port;
+        Some(tokio::spawn(async move {
+            if let Err(e) = run_socks5_proxy(bind_ip, port, lines_c, active_c, dialer_c).await {
+                eprintln!("{e}");
+            }
+        }))
+    } else {
+        None
+    };
+
     let state = AppState { lines, dialer };
     let app = Router::new()
         .route("/", any(route_handler))
@@ -119,6 +156,12 @@ pub async fn run_server(
     }
     sweeper_handle.abort();
     if let Some(h) = probe_handle {
+        h.abort();
+    }
+    if let Some(h) = http_proxy_handle {
+        h.abort();
+    }
+    if let Some(h) = socks_proxy_handle {
         h.abort();
     }
 

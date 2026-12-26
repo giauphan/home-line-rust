@@ -51,6 +51,10 @@ pub fn load_dotenv() {
 #[derive(Debug, Clone)]
 pub struct Settings {
     pub port: u16,
+    pub local_http_port: u16,
+    pub local_socks_port: u16,
+    pub allow_lan: bool,
+    pub active_line: String,
     pub config_url: String,
     pub config_host: Option<String>,
     pub config_token: String,
@@ -113,6 +117,10 @@ impl Settings {
 
         Self {
             port: env_u64("PORT", 3000) as u16,
+            local_http_port: env_u64("LOCAL_HTTP_PORT", 10809) as u16,
+            local_socks_port: env_u64("LOCAL_SOCKS_PORT", 10808) as u16,
+            allow_lan: env_u64("ALLOW_LAN", 0) != 0,
+            active_line: env::var("ACTIVE_LINE").unwrap_or_default(),
             config_url,
             config_host,
             config_token: env::var("CONFIG_TOKEN").unwrap_or_default(),
