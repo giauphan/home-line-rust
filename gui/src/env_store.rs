@@ -137,6 +137,9 @@ pub struct RelayConfig {
     pub local_socks_port: String,
     pub allow_lan: bool,
     pub active_line: String,
+    pub proxy_user: String,
+    pub proxy_pass: String,
+    pub public_host: String,
     pub remote_config_url: String,
     pub config_token: String,
     pub dial_timeout_ms: String,
@@ -162,6 +165,9 @@ impl Default for RelayConfig {
             local_socks_port: "10808".to_string(),
             allow_lan: false,
             active_line: String::new(),
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            public_host: String::new(),
             remote_config_url: String::new(),
             config_token: String::new(),
             dial_timeout_ms: "45000".to_string(),
@@ -214,6 +220,15 @@ impl RelayConfig {
         }
         if let Some(v) = map.get("ACTIVE_LINE") {
             cfg.active_line = v.clone();
+        }
+        if let Some(v) = map.get("PROXY_USER") {
+            cfg.proxy_user = v.clone();
+        }
+        if let Some(v) = map.get("PROXY_PASS") {
+            cfg.proxy_pass = v.clone();
+        }
+        if let Some(v) = map.get("PUBLIC_HOST") {
+            cfg.public_host = v.clone();
         }
         if let Some(v) = map.get("CONFIG_URL") {
             if v.starts_with("http://") || v.starts_with("https://") {
@@ -330,6 +345,8 @@ impl RelayConfig {
             local_socks_port: self.local_socks_port.trim().parse().unwrap_or(10808),
             allow_lan: self.allow_lan,
             active_line: self.active_line.trim().to_string(),
+            proxy_user: self.proxy_user.trim().to_string(),
+            proxy_pass: self.proxy_pass.clone(),
             config_url,
             config_host,
             config_token: self.config_token.trim().to_string(),

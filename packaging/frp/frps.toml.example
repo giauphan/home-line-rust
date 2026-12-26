@@ -1,0 +1,5 @@
+# Example frps.toml for your Linux VPS (Public IP bridge for Home IP behind CGNAT)
+# Run on VPS: ./frps -c ./frps.toml
+bindPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME_STRONG_TOKEN"

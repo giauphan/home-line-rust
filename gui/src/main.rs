@@ -3,6 +3,7 @@
 mod env_store;
 mod i18n;
 mod process;
+mod updater;
 
 use std::fs;
 use std::path::PathBuf;
@@ -20,6 +21,10 @@ use crate::env_store::{
 };
 use crate::i18n::{tr, Lang};
 use crate::process::{open_folder, push_log, LogBuffer};
+use crate::updater::{
+    check_latest_release, cleanup_old_binary, download_and_apply_update, ReleaseInfo,
+    CURRENT_VERSION, DEFAULT_REPO,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tab {
@@ -35,6 +40,8 @@ struct AsyncStatus {
     local_check: String,
     proxy_ip_check: String,
     action_msg: String,
+    update_status: String,
+    available_update: Option<ReleaseInfo>,
 }
 
 struct EmbeddedRelay {
@@ -132,11 +139,14 @@ struct ManagerApp {
     relay: EmbeddedRelay,
     logs: LogBuffer,
     async_state: Arc<Mutex<AsyncStatus>>,
+    update_repo: String,
+    update_busy: Arc<AtomicBool>,
     confirm_clean: bool,
 }
 
 impl ManagerApp {
     fn new() -> Self {
+        cleanup_old_binary();
         let root_dir = resolve_root_dir();
         let env_path = root_dir.join("relay.env");
         let lines_path = root_dir.join("lines.json");
@@ -153,7 +163,7 @@ impl ManagerApp {
         );
         let relay = EmbeddedRelay::new(logs.clone());
 
-        Self {
+        let app = Self {
             root_dir,
             env_path,
             lines_path,
@@ -165,8 +175,12 @@ impl ManagerApp {
             relay,
             logs,
             async_state: Arc::new(Mutex::new(AsyncStatus::default())),
+            update_repo: DEFAULT_REPO.to_string(),
+            update_busy: Arc::new(AtomicBool::new(false)),
             confirm_clean: false,
-        }
+        };
+        app.trigger_update_check(true);
+        app
     }
 
     fn save_all(&mut self) {
@@ -196,6 +210,8 @@ impl ManagerApp {
 
     fn trigger_proxy_ip_check(&self) {
         let http_port = self.cfg.local_http_port.trim().to_string();
+        let p_user = self.cfg.proxy_user.trim().to_string();
+        let p_pass = self.cfg.proxy_pass.clone();
         let state = self.async_state.clone();
         let logs = self.logs.clone();
         state.lock().unwrap().proxy_ip_check = "Testing via HTTP proxy...".to_string();
@@ -204,6 +220,13 @@ impl ManagerApp {
             let proxy_url = format!("http://127.0.0.1:{http_port}");
             let t0 = Instant::now();
             let res = reqwest::Proxy::all(&proxy_url)
+                .map(|p| {
+                    if !p_user.is_empty() {
+                        p.basic_auth(&p_user, &p_pass)
+                    } else {
+                        p
+                    }
+                })
                 .and_then(|p| {
                     reqwest::blocking::Client::builder()
                         .proxy(p)
@@ -249,6 +272,84 @@ impl ManagerApp {
             state.lock().unwrap().local_check = msg;
         });
     }
+
+    fn trigger_update_check(&self, silent: bool) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let repo = self.update_repo.clone();
+        let state = self.async_state.clone();
+        let logs = self.logs.clone();
+        let busy = self.update_busy.clone();
+        if !silent {
+            state.lock().unwrap().update_status = "Checking GitHub Releases...".to_string();
+        }
+        thread::spawn(move || {
+            match check_latest_release(&repo) {
+                Ok(Some(info)) => {
+                    let msg = format!(
+                        "New version available: {} (current: v{})",
+                        info.tag_name, CURRENT_VERSION
+                    );
+                    push_log(&logs, format!("[update] {msg}"));
+                    let mut st = state.lock().unwrap();
+                    st.update_status = msg;
+                    st.available_update = Some(info);
+                }
+                Ok(None) => {
+                    let msg = format!("Up to date (v{CURRENT_VERSION})");
+                    if !silent {
+                        push_log(&logs, format!("[update] {msg}"));
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.update_status = msg;
+                    st.available_update = None;
+                }
+                Err(e) => {
+                    if !silent {
+                        push_log(&logs, format!("[update] check failed: {e}"));
+                        state.lock().unwrap().update_status = format!("Check failed: {e}");
+                    }
+                }
+            }
+            busy.store(false, Ordering::SeqCst);
+        });
+    }
+
+    fn trigger_upgrade(&mut self, info: ReleaseInfo) {
+        if self.update_busy.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        // Save config and stop relay cleanly before swapping the EXE so ports are released.
+        self.save_all();
+        self.relay.stop();
+
+        let state = self.async_state.clone();
+        let logs = self.logs.clone();
+        let busy = self.update_busy.clone();
+        let tag = info.tag_name.clone();
+        state.lock().unwrap().update_status =
+            format!("Downloading {tag} (preserving lines.json & relay.env)...");
+        push_log(&logs, format!("[update] downloading {} ({})", info.asset_name, info.download_url));
+
+        thread::spawn(move || {
+            // Brief pause so embedded server releases sockets cleanly.
+            thread::sleep(Duration::from_millis(200));
+            match download_and_apply_update(&info) {
+                Ok(_) => {
+                    push_log(&logs, format!("[update] upgraded to {tag}, restarting..."));
+                    state.lock().unwrap().update_status = format!("Upgraded to {tag}! Restarting...");
+                    thread::sleep(Duration::from_millis(150));
+                    std::process::exit(0);
+                }
+                Err(e) => {
+                    push_log(&logs, format!("[update] upgrade failed: {e}"));
+                    state.lock().unwrap().update_status = format!("Upgrade failed: {e}");
+                    busy.store(false, Ordering::SeqCst);
+                }
+            }
+        });
+    }
 }
 
 impl eframe::App for ManagerApp {
@@ -261,6 +362,7 @@ impl eframe::App for ManagerApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(s.app_title);
+                ui.label(egui::RichText::new(format!("v{CURRENT_VERSION}")).weak().small());
                 ui.separator();
                 let (dot_color, status_text) = if is_running {
                     (egui::Color32::from_rgb(46, 204, 113), s.status_running)
@@ -269,16 +371,35 @@ impl eframe::App for ManagerApp {
                 };
                 ui.colored_label(dot_color, format!("● {status_text}"));
 
+                let avail_top = self.async_state.lock().unwrap().available_update.clone();
+                let mut trigger_top_upgrade: Option<ReleaseInfo> = None;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.selectable_value(&mut self.lang, Lang::Vi, Lang::Vi.label());
                     ui.selectable_value(&mut self.lang, Lang::En, Lang::En.label());
                     ui.separator();
+                    if let Some(info) = avail_top {
+                        let busy = self.update_busy.load(Ordering::Relaxed);
+                        let label = format!("⬆ {} {}", s.top_upgrade_prefix, info.tag_name);
+                        let btn = egui::Button::new(
+                            egui::RichText::new(label)
+                                .color(egui::Color32::WHITE)
+                                .strong(),
+                        )
+                        .fill(egui::Color32::from_rgb(39, 174, 96));
+                        if ui.add_enabled(!busy, btn).clicked() {
+                            trigger_top_upgrade = Some(info);
+                        }
+                        ui.separator();
+                    }
                     ui.label(
                         egui::RichText::new(format!("{} {}", s.port_label, self.cfg.port))
                             .weak()
                             .small(),
                     );
                 });
+                if let Some(info) = trigger_top_upgrade {
+                    self.trigger_upgrade(info);
+                }
             });
         });
 
@@ -359,9 +480,29 @@ impl ManagerApp {
                 st.action_msg.clone(),
             )
         };
-        let host_disp = if self.cfg.allow_lan { "0.0.0.0" } else { "127.0.0.1" };
-        let http_addr = format!("http://{host_disp}:{}", self.cfg.local_http_port.trim());
-        let socks_addr = format!("socks5h://{host_disp}:{}", self.cfg.local_socks_port.trim());
+        let host_disp = if !self.cfg.public_host.trim().is_empty() {
+            self.cfg.public_host.trim()
+        } else if self.cfg.allow_lan {
+            "0.0.0.0"
+        } else {
+            "127.0.0.1"
+        };
+        let auth_prefix = if !self.cfg.proxy_user.trim().is_empty() {
+            format!("{}:{}@", self.cfg.proxy_user.trim(), self.cfg.proxy_pass)
+        } else {
+            String::new()
+        };
+        let http_addr = format!("http://{auth_prefix}{host_disp}:{}", self.cfg.local_http_port.trim());
+        let socks_addr = format!("socks5h://{auth_prefix}{host_disp}:{}", self.cfg.local_socks_port.trim());
+        let curl_host = if !self.cfg.public_host.trim().is_empty() {
+            self.cfg.public_host.trim()
+        } else {
+            "127.0.0.1"
+        };
+        let curl_cmd = format!(
+            "curl.exe -x \"http://{auth_prefix}{curl_host}:{}\" https://api.bringyour.com/my-ip-info",
+            self.cfg.local_http_port.trim()
+        );
 
         egui::Grid::new("dash_grid")
             .num_columns(2)
@@ -374,10 +515,7 @@ impl ManagerApp {
                         ui.ctx().copy_text(http_addr.clone());
                     }
                     if ui.small_button(s.btn_copy_curl).clicked() {
-                        ui.ctx().copy_text(format!(
-                            "curl.exe -x \"http://127.0.0.1:{}\" https://api.bringyour.com/my-ip-info",
-                            self.cfg.local_http_port.trim()
-                        ));
+                        ui.ctx().copy_text(curl_cmd.clone());
                     }
                 });
                 ui.end_row();
@@ -392,12 +530,25 @@ impl ManagerApp {
                 ui.end_row();
 
                 ui.strong(s.lbl_active_line);
-                let active_label = if self.cfg.active_line.is_empty() {
-                    self.lines.first().map(|l| l.id.as_str()).unwrap_or("—")
+                let active_label = if self.cfg.active_line.eq_ignore_ascii_case("direct") {
+                    "direct (Home IP)".to_string()
+                } else if self.cfg.active_line.is_empty() {
+                    self.lines
+                        .first()
+                        .map(|l| l.id.clone())
+                        .unwrap_or_else(|| "direct (Home IP)".to_string())
                 } else {
-                    self.cfg.active_line.as_str()
+                    self.cfg.active_line.clone()
                 };
-                ui.strong(active_label);
+                ui.horizontal(|ui| {
+                    ui.strong(&active_label);
+                    if ui.small_button(s.btn_use_direct).clicked() {
+                        self.cfg.active_line = "direct".to_string();
+                        self.relay.set_active_line("direct".to_string());
+                        self.async_state.lock().unwrap().action_msg =
+                            "Active exit switched to direct (Home IP)".to_string();
+                    }
+                });
                 ui.end_row();
 
                 ui.strong(s.btn_test_proxy_ip);
@@ -567,6 +718,34 @@ impl ManagerApp {
 
                         ui.label(s.lbl_allow_lan);
                         ui.checkbox(&mut self.cfg.allow_lan, s.chk_enabled);
+                        ui.end_row();
+
+                        ui.label(s.lbl_proxy_user);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.proxy_user)
+                                .hint_text("Leave empty for no auth")
+                                .desired_width(220.0),
+                        );
+                        ui.end_row();
+
+                        ui.label(s.lbl_proxy_pass);
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.proxy_pass)
+                                    .password(!self.show_token)
+                                    .hint_text("Password for HTTP & SOCKS5")
+                                    .desired_width(220.0),
+                            );
+                            ui.checkbox(&mut self.show_token, s.chk_show);
+                        });
+                        ui.end_row();
+
+                        ui.label(s.lbl_public_host);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.cfg.public_host)
+                                .hint_text("e.g. proxy.yourdomain.com or VPS IP")
+                                .desired_width(280.0),
+                        );
                         ui.end_row();
 
                         ui.label(s.lbl_port);
@@ -743,6 +922,65 @@ impl ManagerApp {
         let s = tr(self.lang);
         ui.heading(s.system_heading);
         ui.add_space(6.0);
+
+        let (update_status, avail_update) = {
+            let st = self.async_state.lock().unwrap();
+            (st.update_status.clone(), st.available_update.clone())
+        };
+        let busy = self.update_busy.load(Ordering::Relaxed);
+        let mut upgrade_to_run: Option<ReleaseInfo> = None;
+
+        ui.group(|ui| {
+            ui.strong(s.sec_updates);
+            ui.label(s.update_preserve_note);
+            ui.add_space(4.0);
+            egui::Grid::new("sys_update_grid")
+                .num_columns(2)
+                .spacing([12.0, 6.0])
+                .show(ui, |ui| {
+                    ui.label(s.lbl_current_ver);
+                    ui.monospace(format!("v{CURRENT_VERSION}"));
+                    ui.end_row();
+
+                    ui.label(s.lbl_update_repo);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.update_repo).desired_width(260.0),
+                    );
+                    ui.end_row();
+                });
+
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(!busy, egui::Button::new(s.btn_check_update))
+                    .clicked()
+                {
+                    self.trigger_update_check(false);
+                }
+                if let Some(info) = avail_update {
+                    let btn = egui::Button::new(
+                        egui::RichText::new(format!("⬆ {} ({})", s.btn_upgrade_now, info.tag_name))
+                            .color(egui::Color32::WHITE)
+                            .strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(39, 174, 96));
+                    if ui.add_enabled(!busy, btn).clicked() {
+                        upgrade_to_run = Some(info);
+                    }
+                }
+            });
+
+            if !update_status.is_empty() {
+                ui.add_space(4.0);
+                ui.monospace(&update_status);
+            }
+        });
+
+        if let Some(info) = upgrade_to_run {
+            self.trigger_upgrade(info);
+        }
+
+        ui.add_space(8.0);
 
         ui.group(|ui| {
             ui.strong(s.sec_portable);

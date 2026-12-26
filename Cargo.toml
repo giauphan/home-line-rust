@@ -5,9 +5,9 @@ resolver = "2"
 
 [package]
 name = "relay-entry-rs"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
-description = "Rust port of free-home-line relay-entry (VLESS-over-WS + built-in local HTTP & SOCKS5 proxy with hedged dialing, warm TLS pool, and self-heal watchdog)"
+description = "Rust home/residential proxy & VLESS-over-WS relay with Direct Home IP mode, HTTP/SOCKS5 Basic Auth, hedged dialing, warm TLS pool, and self-heal watchdog"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }

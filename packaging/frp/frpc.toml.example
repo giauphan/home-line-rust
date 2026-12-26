@@ -1,0 +1,23 @@
+# Example frpc.toml for your Home Windows PC (exposes FreeHomeLine HTTP/SOCKS5 ports through your VPS)
+# 1. Start FreeHomeLine with Direct (Home IP) mode and PROXY_USER / PROXY_PASS set.
+# 2. Run on Windows: .\frpc.exe -c .\frpc.toml
+# 3. Connect from anywhere: curl -x http://user:pass@YOUR_VPS_IP:10809 https://api.bringyour.com/my-ip-info
+
+serverAddr = "YOUR_VPS_IP"
+serverPort = 7000
+auth.method = "token"
+auth.token = "CHANGE_ME_STRONG_TOKEN"
+
+[[proxies]]
+name = "homeline-http"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 10809
+remotePort = 10809
+
+[[proxies]]
+name = "homeline-socks5"
+type = "tcp"
+localIP = "127.0.0.1"
+localPort = 10808
+remotePort = 10808

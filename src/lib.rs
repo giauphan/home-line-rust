@@ -20,7 +20,7 @@ use tokio::sync::{oneshot, RwLock};
 
 use crate::config::{spawn_config_refresher, LineMap, Settings};
 use crate::dial::Dialer;
-use crate::local_proxy::{run_http_proxy, run_socks5_proxy};
+use crate::local_proxy::{run_http_proxy, run_socks5_proxy, ProxyAuth};
 use crate::pool::{build_tls_connector, WarmPool};
 use crate::watchdog::Watchdog;
 
@@ -101,14 +101,20 @@ pub async fn run_server(
         [127, 0, 0, 1]
     };
 
+    let proxy_auth = ProxyAuth {
+        user: settings.proxy_user.clone(),
+        pass: settings.proxy_pass.clone(),
+    };
+
     // Local HTTP/HTTPS proxy (e.g. 127.0.0.1:10809)
     let http_proxy_handle = if settings.local_http_port > 0 {
         let lines_c = lines.clone();
         let active_c = active_line_id.clone();
         let dialer_c = dialer.clone();
+        let auth_c = proxy_auth.clone();
         let port = settings.local_http_port;
         Some(tokio::spawn(async move {
-            if let Err(e) = run_http_proxy(bind_ip, port, lines_c, active_c, dialer_c).await {
+            if let Err(e) = run_http_proxy(bind_ip, port, lines_c, active_c, dialer_c, auth_c).await {
                 eprintln!("{e}");
             }
         }))
@@ -121,9 +127,10 @@ pub async fn run_server(
         let lines_c = lines.clone();
         let active_c = active_line_id.clone();
         let dialer_c = dialer.clone();
+        let auth_c = proxy_auth;
         let port = settings.local_socks_port;
         Some(tokio::spawn(async move {
-            if let Err(e) = run_socks5_proxy(bind_ip, port, lines_c, active_c, dialer_c).await {
+            if let Err(e) = run_socks5_proxy(bind_ip, port, lines_c, active_c, dialer_c, auth_c).await {
                 eprintln!("{e}");
             }
         }))
