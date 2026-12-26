@@ -724,7 +724,7 @@ fn install_system_fonts(ctx: &egui::Context) {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "system_ui".to_owned(),
-                Arc::new(egui::FontData::from_owned(bytes)),
+                egui::FontData::from_owned(bytes),
             );
             fonts
                 .families

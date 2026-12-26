@@ -9,6 +9,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{State, WebSocketUpgrade};
 use axum::http::{StatusCode, Uri};
 use axum::response::{Html, IntoResponse, Response};
@@ -32,11 +33,11 @@ struct AppState {
 async fn route_handler(
     State(state): State<AppState>,
     uri: Uri,
-    ws: Option<WebSocketUpgrade>,
+    ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let path = uri.path().to_string();
 
-    if let Some(ws_upgrade) = ws {
+    if let Ok(ws_upgrade) = ws {
         let line = state.lines.read().await.get(&path).cloned();
         match line {
             Some(line) => {
