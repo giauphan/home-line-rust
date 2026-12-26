@@ -104,13 +104,15 @@ pub struct Watchdog {
     fail_threshold: usize,
     min_uptime_ms: u64,
     consecutive_failures: AtomicUsize,
+    exit_on_selfheal: bool,
     exiting: AtomicBool,
     degrade: Option<Mutex<DegradeWatchdog>>,
 }
 
 impl Watchdog {
-    pub fn new(settings: &Settings) -> Arc<Self> {
+    pub fn new(settings: &Settings, exit_on_selfheal: bool) -> Arc<Self> {
         Arc::new(Self {
+            exit_on_selfheal,
             started_at: Instant::now(),
             fail_threshold: settings.selfheal_fail_threshold,
             min_uptime_ms: settings.selfheal_min_uptime_ms,
@@ -152,11 +154,16 @@ impl Watchdog {
         {
             return;
         }
-        eprintln!("self-heal: {reason}, exiting for platform restart");
-        tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            std::process::exit(1);
-        });
+        if self.exit_on_selfheal {
+            eprintln!("self-heal: {reason}, exiting for platform restart");
+            tokio::spawn(async {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+                std::process::exit(1);
+            });
+        } else {
+            eprintln!("self-heal triggered (embedded GUI mode): {reason}");
+            self.exiting.store(false, Ordering::SeqCst);
+        }
     }
 
     fn record_outcome(&self, ok: bool, ms: u64) {

@@ -4,118 +4,185 @@ mod env_store;
 mod i18n;
 mod process;
 
-use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use serde::Deserialize;
+use tokio::sync::oneshot;
 
-use crate::env_store::{resolve_root_dir, RelayConfig};
-use crate::i18n::{tr, Lang};
-use crate::process::{
-    find_relay_binary, find_singbox_binary, open_folder, push_log, query_windows_task_status,
-    run_ps_script, ProcessController,
+use crate::env_store::{
+    generate_uuid_v4, load_local_lines, resolve_root_dir, save_local_lines, ConfigMode,
+    EditableLine, RelayConfig,
 };
+use crate::i18n::{tr, Lang};
+use crate::process::{open_folder, push_log, LogBuffer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tab {
     Dashboard,
+    Lines,
     Config,
     Logs,
     System,
 }
 
-#[derive(Debug, Clone)]
-struct LinePreview {
-    id: String,
-    path: String,
-    upstream: String,
-    uuid_masked: String,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoteConfigPreview {
-    #[serde(default)]
-    lines: HashMap<String, RemoteLinePreview>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RemoteLinePreview {
-    uuid: String,
-    path: String,
-    ur_host: String,
-    ur_port: u16,
-}
-
 #[derive(Default)]
 struct AsyncStatus {
     local_check: String,
-    config_check: String,
-    lines: Vec<LinePreview>,
     action_msg: String,
-    busy: bool,
+}
+
+struct EmbeddedRelay {
+    rt: tokio::runtime::Runtime,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    running: Arc<AtomicBool>,
+    logs: LogBuffer,
+}
+
+impl EmbeddedRelay {
+    fn new(logs: LogBuffer) -> Self {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .worker_threads(2)
+            .build()
+            .expect("failed to create tokio runtime");
+        Self {
+            rt,
+            shutdown_tx: None,
+            running: Arc::new(AtomicBool::new(false)),
+            logs,
+        }
+    }
+
+    fn is_running(&self) -> bool {
+        self.running.load(Ordering::Relaxed)
+    }
+
+    fn start(&mut self, settings: Arc<relay_entry_rs::config::Settings>) {
+        if self.is_running() {
+            return;
+        }
+        let (tx, rx) = oneshot::channel::<()>();
+        self.shutdown_tx = Some(tx);
+        self.running.store(true, Ordering::SeqCst);
+
+        let running = self.running.clone();
+        let logs = self.logs.clone();
+        let port = settings.port;
+        let source = settings.config_url.clone();
+
+        push_log(
+            &logs,
+            format!("[relay] starting on 0.0.0.0:{port} (config: {source})"),
+        );
+
+        self.rt.spawn(async move {
+            let res = relay_entry_rs::run_server(settings, false, rx).await;
+            running.store(false, Ordering::SeqCst);
+            match res {
+                Ok(()) => push_log(&logs, "[relay] stopped cleanly"),
+                Err(e) => push_log(&logs, format!("[err] {e}")),
+            }
+        });
+    }
+
+    fn stop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+            self.running.store(false, Ordering::SeqCst);
+            push_log(&self.logs, "[relay] stop requested");
+        }
+    }
+}
+
+impl Drop for EmbeddedRelay {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct ManagerApp {
     root_dir: PathBuf,
     env_path: PathBuf,
+    lines_path: PathBuf,
     cfg: RelayConfig,
+    lines: Vec<EditableLine>,
     lang: Lang,
     show_token: bool,
     tab: Tab,
-    proc: ProcessController,
-    task_status: String,
+    relay: EmbeddedRelay,
+    logs: LogBuffer,
     async_state: Arc<Mutex<AsyncStatus>>,
-    confirm_uninstall: bool,
+    confirm_clean: bool,
 }
 
 impl ManagerApp {
     fn new() -> Self {
         let root_dir = resolve_root_dir();
         let env_path = root_dir.join("relay.env");
+        let lines_path = root_dir.join("lines.json");
         let cfg = RelayConfig::load_from_file(&env_path);
-        let task_status = query_windows_task_status();
-        let proc = ProcessController::new();
+        let mut lines = load_local_lines(&lines_path);
+        if lines.is_empty() && !lines_path.exists() {
+            lines.push(EditableLine::new_default(1));
+        }
+
+        let logs: LogBuffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(600)));
         push_log(
-            &proc.logs,
-            format!("[manager] workspace: {}", root_dir.display()),
+            &logs,
+            format!("[manager] portable folder: {}", root_dir.display()),
         );
+        let relay = EmbeddedRelay::new(logs.clone());
 
         Self {
             root_dir,
             env_path,
+            lines_path,
             cfg,
+            lines,
             lang: Lang::En,
             show_token: false,
             tab: Tab::Dashboard,
-            proc,
-            task_status,
+            relay,
+            logs,
             async_state: Arc::new(Mutex::new(AsyncStatus::default())),
-            confirm_uninstall: false,
+            confirm_clean: false,
         }
     }
 
-    fn save_config(&mut self) {
-        match self.cfg.save_to_file(&self.env_path) {
+    fn save_all(&mut self) {
+        if let Err(e) = save_local_lines(&self.lines_path, &self.lines) {
+            push_log(&self.logs, format!("[err] {e}"));
+            self.async_state.lock().unwrap().action_msg = e;
+            return;
+        }
+        match self.cfg.save_to_file(&self.env_path, &self.lines_path) {
             Ok(()) => {
-                let msg = format!("Saved {}", self.env_path.display());
-                push_log(&self.proc.logs, format!("[manager] {msg}"));
+                let msg = "Saved relay.env & lines.json".to_string();
+                push_log(&self.logs, format!("[manager] {msg}"));
                 self.async_state.lock().unwrap().action_msg = msg;
             }
             Err(e) => {
-                push_log(&self.proc.logs, format!("[err] {e}"));
+                push_log(&self.logs, format!("[err] {e}"));
                 self.async_state.lock().unwrap().action_msg = e;
             }
         }
     }
 
+    fn start_relay(&mut self) {
+        self.save_all();
+        let settings = self.cfg.to_server_settings(&self.lines_path);
+        self.relay.start(settings);
+    }
+
     fn trigger_local_check(&self) {
         let port = self.cfg.port.trim().to_string();
         let state = self.async_state.clone();
-        let logs = self.proc.logs.clone();
+        let logs = self.logs.clone();
         state.lock().unwrap().local_check = "Checking...".to_string();
 
         thread::spawn(move || {
@@ -136,133 +203,21 @@ impl ManagerApp {
             state.lock().unwrap().local_check = msg;
         });
     }
-
-    fn trigger_config_check(&self) {
-        let url = self.cfg.config_url.trim().to_string();
-        let token = self.cfg.config_token.trim().to_string();
-        let state = self.async_state.clone();
-        let logs = self.proc.logs.clone();
-
-        if url.is_empty() {
-            state.lock().unwrap().config_check = "CONFIG_URL is empty".to_string();
-            return;
-        }
-        state.lock().unwrap().config_check = "Fetching...".to_string();
-
-        thread::spawn(move || {
-            let client = reqwest::blocking::Client::builder()
-                .timeout(Duration::from_secs(12))
-                .build();
-            let result = client.and_then(|c| {
-                let mut req = c.get(&url).header("User-Agent", "relay-manager");
-                if !token.is_empty() {
-                    req = req.header("x-config-token", token);
-                }
-                req.send()
-            });
-
-            match result {
-                Ok(resp) if resp.status().is_success() => {
-                    match resp.json::<RemoteConfigPreview>() {
-                        Ok(parsed) => {
-                            let mut previews: Vec<LinePreview> = parsed
-                                .lines
-                                .into_iter()
-                                .map(|(id, l)| {
-                                    let masked = if l.uuid.len() >= 8 {
-                                        format!(
-                                            "{}...{}",
-                                            &l.uuid[..4],
-                                            &l.uuid[l.uuid.len() - 4..]
-                                        )
-                                    } else {
-                                        "****".to_string()
-                                    };
-                                    LinePreview {
-                                        id,
-                                        path: l.path,
-                                        upstream: format!("{}:{}", l.ur_host, l.ur_port),
-                                        uuid_masked: masked,
-                                    }
-                                })
-                                .collect();
-                            previews.sort_by(|a, b| a.id.cmp(&b.id));
-                            let msg = format!("OK — {} line(s) found", previews.len());
-                            push_log(&logs, format!("[config] {msg}"));
-                            let mut st = state.lock().unwrap();
-                            st.config_check = msg;
-                            st.lines = previews;
-                        }
-                        Err(e) => {
-                            let msg = format!("Invalid JSON: {e}");
-                            push_log(&logs, format!("[config] {msg}"));
-                            state.lock().unwrap().config_check = msg;
-                        }
-                    }
-                }
-                Ok(resp) => {
-                    let msg = format!("HTTP {}", resp.status());
-                    push_log(&logs, format!("[config] {msg}"));
-                    state.lock().unwrap().config_check = msg;
-                }
-                Err(e) => {
-                    let msg = format!("Fetch error: {e}");
-                    push_log(&logs, format!("[config] {msg}"));
-                    state.lock().unwrap().config_check = msg;
-                }
-            }
-        });
-    }
-
-    fn run_background_script(
-        &self,
-        script_rel: &'static str,
-        args: &'static [&'static str],
-        label: &'static str,
-    ) {
-        let root = self.root_dir.clone();
-        let state = self.async_state.clone();
-        let logs = self.proc.logs.clone();
-        {
-            let mut st = state.lock().unwrap();
-            st.busy = true;
-            st.action_msg = format!("Running {label}...");
-        }
-        thread::spawn(move || {
-            let res = run_ps_script(&root, script_rel, args);
-            let mut st = state.lock().unwrap();
-            st.busy = false;
-            match res {
-                Ok(out) => {
-                    for line in out.lines().filter(|l| !l.trim().is_empty()) {
-                        push_log(&logs, format!("[ps] {line}"));
-                    }
-                    st.action_msg = format!("{label}: completed.");
-                }
-                Err(err) => {
-                    push_log(&logs, format!("[err] {label}: {err}"));
-                    st.action_msg = format!("{label} failed (see Logs tab).");
-                }
-            }
-        });
-    }
 }
 
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         ctx.request_repaint_after(Duration::from_millis(250));
-        let is_running = self.proc.is_running();
+        let is_running = self.relay.is_running();
         let s = tr(self.lang);
 
-        // Top bar with status badge and EN/VI language toggle
+        // Top bar with live status + EN/VI switcher
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading(s.app_title);
                 ui.separator();
                 let (dot_color, status_text) = if is_running {
-                    (egui::Color32::from_rgb(46, 204, 113), s.status_running_gui)
-                } else if self.task_status.contains("Running") {
-                    (egui::Color32::from_rgb(52, 152, 219), s.status_running_task)
+                    (egui::Color32::from_rgb(46, 204, 113), s.status_running)
                 } else {
                     (egui::Color32::from_rgb(231, 76, 60), s.status_stopped)
                 };
@@ -281,13 +236,14 @@ impl eframe::App for ManagerApp {
             });
         });
 
-        // Left sidebar navigation
+        // Left sidebar
         egui::SidePanel::left("sidebar")
             .resizable(false)
             .default_width(175.0)
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.selectable_value(&mut self.tab, Tab::Dashboard, s.tab_dashboard);
+                ui.selectable_value(&mut self.tab, Tab::Lines, s.tab_lines);
                 ui.selectable_value(&mut self.tab, Tab::Config, s.tab_config);
                 ui.selectable_value(&mut self.tab, Tab::Logs, s.tab_logs);
                 ui.selectable_value(&mut self.tab, Tab::System, s.tab_system);
@@ -301,9 +257,10 @@ impl eframe::App for ManagerApp {
                 });
             });
 
-        // Main panel
+        // Main content
         egui::CentralPanel::default().show(ctx, |ui| match self.tab {
             Tab::Dashboard => self.render_dashboard(ui, is_running),
+            Tab::Lines => self.render_lines(ui),
             Tab::Config => self.render_config(ui),
             Tab::Logs => self.render_logs(ui),
             Tab::System => self.render_system(ui),
@@ -323,101 +280,46 @@ impl ManagerApp {
                     .add_enabled(!is_running, egui::Button::new(format!("▶ {}", s.btn_start)))
                     .clicked()
                 {
-                    self.save_config();
-                    if let Err(e) = self.proc.start(&self.root_dir) {
-                        self.async_state.lock().unwrap().action_msg = e.clone();
-                        push_log(&self.proc.logs, format!("[err] {e}"));
-                    }
+                    self.start_relay();
                 }
                 if ui
                     .add_enabled(is_running, egui::Button::new(format!("■ {}", s.btn_stop)))
                     .clicked()
                 {
-                    self.proc.stop();
+                    self.relay.stop();
                 }
                 if ui.button(format!("↻ {}", s.btn_restart)).clicked() {
-                    self.proc.stop();
-                    self.save_config();
-                    if let Err(e) = self.proc.start(&self.root_dir) {
-                        self.async_state.lock().unwrap().action_msg = e.clone();
-                    }
+                    self.relay.stop();
+                    std::thread::sleep(Duration::from_millis(120));
+                    self.start_relay();
                 }
                 ui.separator();
                 if ui.button(s.btn_test_local).clicked() {
                     self.trigger_local_check();
-                }
-                if ui.button(s.btn_fetch_config).clicked() {
-                    self.trigger_config_check();
                 }
             });
         });
 
         ui.add_space(8.0);
 
-        let relay_bin = find_relay_binary(&self.root_dir);
-        let singbox_bin = find_singbox_binary(&self.root_dir);
-        let (local_check, config_check, lines, action_msg, busy) = {
+        let (local_check, action_msg) = {
             let st = self.async_state.lock().unwrap();
-            (
-                st.local_check.clone(),
-                st.config_check.clone(),
-                st.lines.clone(),
-                st.action_msg.clone(),
-                st.busy,
-            )
+            (st.local_check.clone(), st.action_msg.clone())
         };
 
-        egui::Grid::new("status_grid")
+        egui::Grid::new("dash_grid")
             .num_columns(2)
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
-                ui.strong(s.lbl_relay_bin);
-                match relay_bin {
-                    Some(p) => ui.colored_label(
-                        egui::Color32::from_rgb(46, 204, 113),
-                        p.display().to_string(),
-                    ),
-                    None => ui.colored_label(
-                        egui::Color32::from_rgb(231, 76, 60),
-                        s.msg_missing_relay,
-                    ),
-                };
-                ui.end_row();
-
-                ui.strong(s.lbl_singbox_bin);
-                ui.horizontal(|ui| match singbox_bin {
-                    Some(p) => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(46, 204, 113),
-                            p.display().to_string(),
-                        );
-                    }
-                    None => {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(241, 196, 15),
-                            s.msg_singbox_missing,
-                        );
-                        if ui
-                            .add_enabled(!busy, egui::Button::new(s.btn_download_singbox))
-                            .clicked()
-                        {
-                            self.run_background_script(
-                                "scripts\\setup-windows.ps1",
-                                &[],
-                                "setup-windows",
-                            );
-                        }
-                    }
+                ui.strong(s.lbl_mode);
+                ui.label(match self.cfg.mode {
+                    ConfigMode::LocalUi => s.mode_local,
+                    ConfigMode::RemoteUrl => s.mode_remote,
                 });
                 ui.end_row();
 
-                ui.strong(s.lbl_bg_task);
-                ui.horizontal(|ui| {
-                    ui.label(&self.task_status);
-                    if ui.small_button(s.btn_refresh).clicked() {
-                        self.task_status = query_windows_task_status();
-                    }
-                });
+                ui.strong(s.lbl_lines_count);
+                ui.label(format!("{}", self.lines.len()));
                 ui.end_row();
 
                 ui.strong(s.lbl_local_check);
@@ -428,12 +330,8 @@ impl ManagerApp {
                 });
                 ui.end_row();
 
-                ui.strong(s.lbl_config_check);
-                ui.label(if config_check.is_empty() {
-                    "—"
-                } else {
-                    &config_check
-                });
+                ui.strong(s.lbl_data_dir);
+                ui.monospace(self.root_dir.display().to_string());
                 ui.end_row();
             });
 
@@ -442,30 +340,103 @@ impl ManagerApp {
             ui.colored_label(egui::Color32::from_rgb(100, 181, 246), action_msg);
         }
 
-        if !lines.is_empty() {
-            ui.add_space(10.0);
-            ui.heading(s.lines_heading);
-            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
-                egui::Grid::new("lines_table")
+        if !self.lines.is_empty() {
+            ui.add_space(12.0);
+            ui.heading(s.active_lines_heading);
+            egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                egui::Grid::new("dash_lines")
                     .striped(true)
                     .num_columns(4)
-                    .spacing([18.0, 5.0])
+                    .spacing([16.0, 6.0])
                     .show(ui, |ui| {
                         ui.strong(s.col_id);
                         ui.strong(s.col_path);
-                        ui.strong(s.col_upstream);
-                        ui.strong(s.col_uuid);
+                        ui.strong(s.col_host);
+                        ui.strong("");
                         ui.end_row();
 
-                        for l in &lines {
-                            ui.label(&l.id);
-                            ui.monospace(&l.path);
-                            ui.monospace(&l.upstream);
-                            ui.monospace(&l.uuid_masked);
+                        for item in &self.lines {
+                            ui.label(&item.id);
+                            ui.monospace(&item.path);
+                            ui.monospace(format!("{}:{}", item.ur_host, item.ur_port));
+                            if ui.small_button(s.btn_copy_vless).clicked() {
+                                let uri = item.vless_uri(&self.cfg.port);
+                                ui.ctx().copy_text(uri);
+                                self.async_state.lock().unwrap().action_msg =
+                                    format!("Copied VLESS URI for {}", item.id);
+                            }
                             ui.end_row();
                         }
                     });
             });
+        }
+    }
+
+    fn render_lines(&mut self, ui: &mut egui::Ui) {
+        let s = tr(self.lang);
+        ui.horizontal(|ui| {
+            ui.heading(s.lines_heading);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button(s.btn_save_lines).clicked() {
+                    self.save_all();
+                }
+                if ui.button(s.btn_add_line).clicked() {
+                    self.lines.push(EditableLine::new_default(self.lines.len() + 1));
+                }
+            });
+        });
+        ui.label(egui::RichText::new(s.lines_subtitle).weak().small());
+        ui.add_space(6.0);
+
+        if self.lines.is_empty() {
+            ui.label(s.no_lines_hint);
+            return;
+        }
+
+        let mut delete_idx: Option<usize> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            for (idx, item) in self.lines.iter_mut().enumerate() {
+                ui.group(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong(format!("#{}", idx + 1));
+                        ui.label(s.col_id);
+                        ui.add(egui::TextEdit::singleline(&mut item.id).desired_width(100.0));
+                        ui.label(s.col_path);
+                        ui.add(egui::TextEdit::singleline(&mut item.path).desired_width(120.0));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(s.btn_delete).clicked() {
+                                delete_idx = Some(idx);
+                            }
+                            if ui.small_button(s.btn_copy_vless).clicked() {
+                                let uri = item.vless_uri(&self.cfg.port);
+                                ui.ctx().copy_text(uri);
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(s.col_uuid);
+                        ui.add(egui::TextEdit::singleline(&mut item.uuid).desired_width(270.0));
+                        if ui.small_button(s.btn_gen_uuid).clicked() {
+                            item.uuid = generate_uuid_v4();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(s.col_host);
+                        ui.add(
+                            egui::TextEdit::singleline(&mut item.ur_host)
+                                .hint_text("token.edge-host.example.com")
+                                .desired_width(290.0),
+                        );
+                        ui.label(s.col_port);
+                        ui.add(egui::TextEdit::singleline(&mut item.ur_port).desired_width(60.0));
+                    });
+                });
+                ui.add_space(4.0);
+            }
+        });
+
+        if let Some(i) = delete_idx {
+            self.lines.remove(i);
         }
     }
 
@@ -485,25 +456,34 @@ impl ManagerApp {
                         ui.add(egui::TextEdit::singleline(&mut self.cfg.port).desired_width(120.0));
                         ui.end_row();
 
-                        ui.label(s.lbl_config_url);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.cfg.config_url)
-                                .hint_text("https://example.com/lines.json")
-                                .desired_width(440.0),
-                        );
-                        ui.end_row();
-
-                        ui.label(s.lbl_config_token);
+                        ui.label(s.lbl_config_source);
                         ui.horizontal(|ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.cfg.config_token)
-                                    .password(!self.show_token)
-                                    .hint_text("Optional x-config-token")
-                                    .desired_width(360.0),
-                            );
-                            ui.checkbox(&mut self.show_token, s.chk_show);
+                            ui.radio_value(&mut self.cfg.mode, ConfigMode::LocalUi, s.mode_local);
+                            ui.radio_value(&mut self.cfg.mode, ConfigMode::RemoteUrl, s.mode_remote);
                         });
                         ui.end_row();
+
+                        if self.cfg.mode == ConfigMode::RemoteUrl {
+                            ui.label(s.lbl_config_url);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.remote_config_url)
+                                    .hint_text("https://gist.githubusercontent.com/.../lines.json")
+                                    .desired_width(430.0),
+                            );
+                            ui.end_row();
+
+                            ui.label(s.lbl_config_token);
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.cfg.config_token)
+                                        .password(!self.show_token)
+                                        .hint_text("Optional x-config-token")
+                                        .desired_width(350.0),
+                                );
+                                ui.checkbox(&mut self.show_token, s.chk_show);
+                            });
+                            ui.end_row();
+                        }
                     });
             });
 
@@ -598,10 +578,11 @@ impl ManagerApp {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 if ui.button(s.btn_save_env).clicked() {
-                    self.save_config();
+                    self.save_all();
                 }
                 if ui.button(s.btn_reload_disk).clicked() {
                     self.cfg = RelayConfig::load_from_file(&self.env_path);
+                    self.lines = load_local_lines(&self.lines_path);
                 }
             });
         });
@@ -613,11 +594,10 @@ impl ManagerApp {
             ui.heading(s.logs_heading);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button(s.btn_clear).clicked() {
-                    self.proc.logs.lock().unwrap().clear();
+                    self.logs.lock().unwrap().clear();
                 }
                 if ui.button(s.btn_copy_all).clicked() {
                     let all = self
-                        .proc
                         .logs
                         .lock()
                         .unwrap()
@@ -631,7 +611,7 @@ impl ManagerApp {
         });
         ui.separator();
 
-        let snapshot: Vec<String> = self.proc.logs.lock().unwrap().iter().cloned().collect();
+        let snapshot: Vec<String> = self.logs.lock().unwrap().iter().cloned().collect();
         egui::ScrollArea::vertical()
             .stick_to_bottom(true)
             .auto_shrink([false, false])
@@ -647,65 +627,29 @@ impl ManagerApp {
         ui.heading(s.system_heading);
         ui.add_space(6.0);
 
-        let busy = self.async_state.lock().unwrap().busy;
-
         ui.group(|ui| {
-            ui.strong(s.sec_task);
-            ui.label(format!("{} {}", s.lbl_current_status, self.task_status));
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new(s.btn_install_task))
-                    .clicked()
-                {
-                    self.save_config();
-                    self.proc.stop();
-                    self.run_background_script(
-                        "scripts\\setup-windows.ps1",
-                        &["-InstallTask"],
-                        "Install Scheduled Task",
-                    );
-                    self.task_status = query_windows_task_status();
-                }
-                if ui
-                    .add_enabled(!busy, egui::Button::new(s.btn_remove_task))
-                    .clicked()
-                {
-                    self.run_background_script(
-                        "scripts\\uninstall-windows.ps1",
-                        &[],
-                        "Remove Task & Binaries",
-                    );
-                    self.task_status = query_windows_task_status();
-                }
-            });
-        });
-
-        ui.add_space(10.0);
-
-        ui.group(|ui| {
-            ui.colored_label(egui::Color32::from_rgb(231, 76, 60), s.sec_uninstall);
-            ui.label(s.uninstall_desc_1);
-            ui.label(s.uninstall_desc_2);
+            ui.strong(s.sec_portable);
+            ui.label(s.portable_desc_1);
+            ui.label(s.portable_desc_2);
             ui.add_space(6.0);
-            if !self.confirm_uninstall {
-                if ui.button(s.btn_clean_uninstall).clicked() {
-                    self.confirm_uninstall = true;
+
+            if !self.confirm_clean {
+                if ui.button(s.btn_clean_data).clicked() {
+                    self.confirm_clean = true;
                 }
             } else {
                 ui.horizontal(|ui| {
                     if ui.button(s.btn_confirm_clean).clicked() {
-                        self.confirm_uninstall = false;
-                        self.proc.stop();
-                        self.run_background_script(
-                            "scripts\\uninstall-windows.ps1",
-                            &[],
-                            "Clean Uninstall",
-                        );
-                        self.task_status = query_windows_task_status();
+                        self.confirm_clean = false;
+                        self.relay.stop();
+                        let _ = fs::remove_file(&self.env_path);
+                        let _ = fs::remove_file(&self.lines_path);
+                        self.cfg = RelayConfig::default();
+                        self.lines.clear();
+                        push_log(&self.logs, "[manager] deleted relay.env and lines.json");
                     }
                     if ui.button(s.btn_cancel).clicked() {
-                        self.confirm_uninstall = false;
+                        self.confirm_clean = false;
                     }
                 });
             }
@@ -740,12 +684,12 @@ fn install_system_fonts(ctx: &egui::Context) {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([920.0, 620.0])
-            .with_min_inner_size([740.0, 480.0]),
+            .with_inner_size([960.0, 640.0])
+            .with_min_inner_size([760.0, 500.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Free Home Line Manager",
+        "Free Home Line",
         options,
         Box::new(|cc| {
             install_system_fonts(&cc.egui_ctx);

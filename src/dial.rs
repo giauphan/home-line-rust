@@ -232,13 +232,13 @@ impl Dialer {
         }
     }
 
-    pub fn spawn_self_probe(self: &Arc<Self>, lines: LineMap) {
+    pub fn spawn_self_probe(self: &Arc<Self>, lines: LineMap) -> Option<tokio::task::JoinHandle<()>> {
         if self.settings.selfprobe_ms == 0 {
-            return;
+            return None;
         }
         let interval_ms = self.settings.selfprobe_ms;
         let dialer = self.clone();
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             // Initial probe shortly after boot.
             tokio::time::sleep(Duration::from_millis(interval_ms.min(5000))).await;
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
@@ -247,7 +247,7 @@ impl Dialer {
                 dialer.self_probe_once(&lines, interval_ms).await;
                 ticker.tick().await;
             }
-        });
+        }))
     }
 
     async fn self_probe_once(self: &Arc<Self>, lines: &LineMap, interval_ms: u64) {

@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::env;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use reqwest::redirect::Policy;
 use reqwest::Url;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tokio::task::JoinHandle;
 
 /// Lightweight .env loader (no external crate needed).
 /// Reads `relay.env` or `.env` next to the binary or in the current working directory.
@@ -37,7 +38,6 @@ pub fn load_dotenv() {
                     let key = k.trim();
                     let val = v.trim().trim_matches('"').trim_matches('\'');
                     if !key.is_empty() && env::var_os(key).is_none() {
-                        // Safe here: called once at startup before spawning threads.
                         env::set_var(key, val);
                     }
                 }
@@ -101,7 +101,7 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 impl Settings {
     pub fn from_env() -> Self {
-        let config_url = env::var("CONFIG_URL").unwrap_or_default();
+        let config_url = env::var("CONFIG_URL").unwrap_or_else(|_| "lines.json".to_string());
         let config_host = Url::parse(&config_url)
             .ok()
             .and_then(|u| {
@@ -145,6 +145,7 @@ impl Settings {
 #[derive(Debug, Clone)]
 pub struct Line {
     pub id: String,
+    #[allow(dead_code)]
     pub path: String,
     pub uuid_bytes: [u8; 16],
     pub ur_host: String,
@@ -159,18 +160,18 @@ impl Line {
 
 pub type LineMap = Arc<RwLock<HashMap<String, Arc<Line>>>>;
 
-#[derive(Debug, Deserialize)]
-struct RemoteConfig {
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RemoteConfig {
     #[serde(default)]
-    lines: HashMap<String, RemoteLine>,
+    pub lines: HashMap<String, RemoteLine>,
 }
 
-#[derive(Debug, Deserialize)]
-struct RemoteLine {
-    uuid: String,
-    path: String,
-    ur_host: String,
-    ur_port: u16,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RemoteLine {
+    pub uuid: String,
+    pub path: String,
+    pub ur_host: String,
+    pub ur_port: u16,
 }
 
 pub fn parse_uuid_bytes(u: &str) -> Option<[u8; 16]> {
@@ -186,6 +187,49 @@ pub fn parse_uuid_bytes(u: &str) -> Option<[u8; 16]> {
     Some(out)
 }
 
+fn parse_lines_json(buf: &[u8]) -> Result<HashMap<String, Arc<Line>>, String> {
+    let cfg: RemoteConfig = serde_json::from_slice(buf).map_err(|e| {
+        let snippet = String::from_utf8_lossy(&buf[..buf.len().min(80)]);
+        format!("parse error ({e}) body: {snippet}")
+    })?;
+
+    let mut next = HashMap::new();
+    for (id, l) in cfg.lines {
+        if let Some(uuid_bytes) = parse_uuid_bytes(&l.uuid) {
+            if !l.path.is_empty() && !l.ur_host.is_empty() && l.ur_port > 0 {
+                let path = l.path.clone();
+                next.insert(
+                    path,
+                    Arc::new(Line {
+                        id,
+                        path: l.path,
+                        uuid_bytes,
+                        ur_host: l.ur_host,
+                        ur_port: l.ur_port,
+                    }),
+                );
+            }
+        }
+    }
+
+    if next.is_empty() {
+        return Err("no usable lines found".to_string());
+    }
+    Ok(next)
+}
+
+fn is_remote_url(s: &str) -> bool {
+    s.starts_with("http://") || s.starts_with("https://")
+}
+
+fn local_config_path(spec: &str) -> PathBuf {
+    let stripped = spec
+        .strip_prefix("file:///")
+        .or_else(|| spec.strip_prefix("file://"))
+        .unwrap_or(spec);
+    PathBuf::from(stripped)
+}
+
 fn host_with_optional_port(url: &Url) -> Option<String> {
     url.host_str().map(|h| match url.port() {
         Some(p) => format!("{h}:{p}"),
@@ -197,6 +241,13 @@ async fn fetch_config_once(
     client: &reqwest::Client,
     settings: &Settings,
 ) -> Result<HashMap<String, Arc<Line>>, String> {
+    if !is_remote_url(&settings.config_url) {
+        let path = local_config_path(&settings.config_url);
+        let bytes = fs::read(&path)
+            .map_err(|e| format!("failed to read local config {}: {e}", path.display()))?;
+        return parse_lines_json(&bytes);
+    }
+
     let mut current =
         Url::parse(&settings.config_url).map_err(|e| format!("invalid CONFIG_URL: {e}"))?;
 
@@ -254,76 +305,76 @@ async fn fetch_config_once(
             buf.extend_from_slice(&chunk);
         }
 
-        let cfg: RemoteConfig = serde_json::from_slice(&buf).map_err(|e| {
-            let snippet = String::from_utf8_lossy(&buf[..buf.len().min(80)]);
-            format!("parse error ({e}) body: {snippet}")
-        })?;
-
-        let mut next = HashMap::new();
-        for (id, l) in cfg.lines {
-            if let Some(uuid_bytes) = parse_uuid_bytes(&l.uuid) {
-                if !l.path.is_empty() && !l.ur_host.is_empty() && l.ur_port > 0 {
-                    let path = l.path.clone();
-                    next.insert(
-                        path,
-                        Arc::new(Line {
-                            id,
-                            path: l.path,
-                            uuid_bytes,
-                            ur_host: l.ur_host,
-                            ur_port: l.ur_port,
-                        }),
-                    );
-                }
-            }
-        }
-
-        if next.is_empty() {
-            return Err("status 200 but no usable lines".to_string());
-        }
-        return Ok(next);
+        return parse_lines_json(&buf);
     }
 
     Err("redirect loop".to_string())
 }
 
-pub fn spawn_config_refresher<F>(settings: Arc<Settings>, lines: LineMap, on_reload: F)
+pub fn spawn_config_refresher<F>(
+    settings: Arc<Settings>,
+    lines: LineMap,
+    on_reload: F,
+) -> Option<JoinHandle<()>>
 where
     F: Fn(Vec<Arc<Line>>) + Send + Sync + 'static,
 {
     if settings.config_url.is_empty() {
         eprintln!("CONFIG_URL not set; no lines will be loaded");
-        return;
+        return None;
     }
 
+    let is_local = !is_remote_url(&settings.config_url);
     let client = reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
         .expect("failed to build reqwest client");
 
-    tokio::spawn(async move {
+    Some(tokio::spawn(async move {
         let mut fetch_failures: usize = 0;
+        let mut last_local_signature: Option<String> = None;
+
         loop {
             match fetch_config_once(&client, &settings).await {
                 Ok(next) => {
-                    let keys: Vec<String> = next.keys().cloned().collect();
-                    let line_list: Vec<Arc<Line>> = next.values().cloned().collect();
-                    *lines.write().await = next;
+                    let mut keys: Vec<String> = next.keys().cloned().collect();
+                    keys.sort();
+                    let sig = format!(
+                        "{:?}",
+                        next.values()
+                            .map(|l| (&l.id, &l.ur_host, l.ur_port))
+                            .collect::<Vec<_>>()
+                    );
+                    let changed = !is_local || last_local_signature.as_deref() != Some(sig.as_str());
+                    if changed {
+                        let line_list: Vec<Arc<Line>> = next.values().cloned().collect();
+                        *lines.write().await = next;
+                        last_local_signature = Some(sig);
+                        println!("config loaded: {}", keys.join(","));
+                        on_reload(line_list);
+                    }
                     fetch_failures = 0;
-                    println!("config loaded: {}", keys.join(","));
-                    on_reload(line_list);
-                    tokio::time::sleep(Duration::from_secs(5 * 60)).await;
+                    let sleep_secs = if is_local { 3 } else { 5 * 60 };
+                    tokio::time::sleep(Duration::from_secs(sleep_secs)).await;
                 }
                 Err(reason) => {
                     fetch_failures += 1;
-                    eprintln!(
-                        "config fetch failed: {reason} (consecutive failures: {fetch_failures})"
-                    );
-                    let delay = if fetch_failures < 3 { 30 } else { 5 * 60 };
+                    if !is_local || fetch_failures == 1 || fetch_failures % 20 == 0 {
+                        eprintln!(
+                            "config fetch failed: {reason} (consecutive failures: {fetch_failures})"
+                        );
+                    }
+                    let delay = if is_local {
+                        3
+                    } else if fetch_failures < 3 {
+                        30
+                    } else {
+                        5 * 60
+                    };
                     tokio::time::sleep(Duration::from_secs(delay)).await;
                 }
             }
         }
-    });
+    }))
 }
