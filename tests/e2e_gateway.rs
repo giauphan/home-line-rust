@@ -590,7 +590,7 @@ async fn test_e2e_reverse_tunnel_cgnat_http_socks5_ssrf_and_admin() {
         .await
         .expect("json");
 
-    assert_eq!(stats_json["version"], "0.6.0");
+    assert_eq!(stats_json["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(
         stats_json["tunnel_agents"][0]["agent_id"],
         "home-viettel-hcm"

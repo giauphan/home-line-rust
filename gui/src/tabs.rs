@@ -1,5 +1,3 @@
-use std::fs;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use eframe::egui;
@@ -9,8 +7,7 @@ use crate::env_store::{
     EditableLine, EditableUser, RelayConfig,
 };
 use crate::i18n::tr;
-use crate::process::push_log;
-use crate::updater::{ReleaseInfo, CURRENT_VERSION};
+use crate::win_shell::{pin_current_to_start_menu, set_autostart_minimized};
 use crate::ManagerApp;
 
 impl ManagerApp {
@@ -19,8 +16,9 @@ impl ManagerApp {
         ui.heading(s.control_center);
         ui.add_space(6.0);
 
+        let mut request_hide_tray = false;
         ui.group(|ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(!is_running, egui::Button::new(format!("▶ {}", s.btn_start)))
                     .clicked()
@@ -45,8 +43,57 @@ impl ManagerApp {
                 if ui.button(s.btn_test_local).clicked() {
                     self.trigger_local_check();
                 }
+                if self.tray.is_available() {
+                    ui.separator();
+                    if ui.button(s.btn_hide_tray).clicked() {
+                        request_hide_tray = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(s.lbl_bg_tray_mode);
+                if ui
+                    .checkbox(&mut self.cfg.auto_start_relay, s.chk_auto_start_relay)
+                    .changed()
+                {
+                    self.save_all();
+                }
+                if ui
+                    .checkbox(&mut self.cfg.close_to_tray, s.chk_close_to_tray)
+                    .changed()
+                {
+                    self.save_all();
+                }
+                let mut auto_win = self.win_autostart_enabled;
+                if ui.checkbox(&mut auto_win, s.chk_win_startup).changed() {
+                    match set_autostart_minimized(auto_win, None) {
+                        Ok(msg) => {
+                            self.win_autostart_enabled = auto_win;
+                            self.set_action_msg(msg);
+                        }
+                        Err(e) => self.set_action_msg(e),
+                    }
+                }
+                if !self.win_start_menu_pinned && ui.small_button(s.btn_pin_start_menu).clicked() {
+                    match pin_current_to_start_menu(&self.root_dir) {
+                        Ok(p) => {
+                            self.win_start_menu_pinned = true;
+                            self.set_action_msg(format!(
+                                "Start Menu shortcut ready: {}",
+                                p.display()
+                            ));
+                        }
+                        Err(e) => self.set_action_msg(e),
+                    }
+                }
             });
         });
+
+        if request_hide_tray {
+            self.hide_to_tray(ui.ctx());
+        }
 
         ui.add_space(8.0);
 
@@ -182,7 +229,7 @@ impl ManagerApp {
             ui.add_space(12.0);
             ui.heading(s.active_lines_heading);
             egui::ScrollArea::vertical()
-                .max_height(220.0)
+                .max_height(200.0)
                 .show(ui, |ui| {
                     egui::Grid::new("dash_lines")
                         .striped(true)
@@ -628,142 +675,6 @@ impl ManagerApp {
                     self.users = load_editable_users(&self.users_path);
                 }
             });
-        });
-    }
-
-    pub(crate) fn render_logs(&mut self, ui: &mut egui::Ui) {
-        let s = tr(self.lang);
-        ui.horizontal(|ui| {
-            ui.heading(s.logs_heading);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(s.btn_clear).clicked() {
-                    self.logs.lock().unwrap_or_else(|e| e.into_inner()).clear();
-                }
-                if ui.button(s.btn_copy_all).clicked() {
-                    let all = self
-                        .logs
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .iter()
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(all);
-                }
-            });
-        });
-        ui.separator();
-
-        let snapshot: Vec<String> = self
-            .logs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .cloned()
-            .collect();
-        egui::ScrollArea::vertical()
-            .stick_to_bottom(true)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for line in &snapshot {
-                    ui.monospace(line);
-                }
-            });
-    }
-
-    pub(crate) fn render_system(&mut self, ui: &mut egui::Ui) {
-        let s = tr(self.lang);
-        ui.heading(s.system_heading);
-        ui.add_space(6.0);
-
-        let (update_status, avail_update) = {
-            let st = self.async_state.lock().unwrap_or_else(|e| e.into_inner());
-            (st.update_status.clone(), st.available_update.clone())
-        };
-        let busy = self.update_busy.load(Ordering::Relaxed);
-        let mut upgrade_to_run: Option<ReleaseInfo> = None;
-
-        ui.group(|ui| {
-            ui.strong(s.sec_updates);
-            ui.label(s.update_preserve_note);
-            ui.add_space(4.0);
-            egui::Grid::new("sys_update_grid")
-                .num_columns(2)
-                .spacing([12.0, 6.0])
-                .show(ui, |ui| {
-                    ui.label(s.lbl_current_ver);
-                    ui.monospace(format!("v{CURRENT_VERSION}"));
-                    ui.end_row();
-
-                    ui.label(s.lbl_update_repo);
-                    ui.add(egui::TextEdit::singleline(&mut self.update_repo).desired_width(260.0));
-                    ui.end_row();
-                });
-
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!busy, egui::Button::new(s.btn_check_update))
-                    .clicked()
-                {
-                    self.trigger_update_check(false);
-                }
-                if let Some(info) = avail_update {
-                    let btn = egui::Button::new(
-                        egui::RichText::new(format!("⬆ {} ({})", s.btn_upgrade_now, info.tag_name))
-                            .color(egui::Color32::WHITE)
-                            .strong(),
-                    )
-                    .fill(egui::Color32::from_rgb(39, 174, 96));
-                    if ui.add_enabled(!busy, btn).clicked() {
-                        upgrade_to_run = Some(info);
-                    }
-                }
-            });
-
-            if !update_status.is_empty() {
-                ui.add_space(4.0);
-                ui.monospace(&update_status);
-            }
-        });
-
-        if let Some(info) = upgrade_to_run {
-            self.trigger_upgrade(info);
-        }
-
-        ui.add_space(8.0);
-
-        ui.group(|ui| {
-            ui.strong(s.sec_portable);
-            ui.label(s.portable_desc_1);
-            ui.label(s.portable_desc_2);
-            ui.add_space(6.0);
-
-            if !self.confirm_clean {
-                if ui.button(s.btn_clean_data).clicked() {
-                    self.confirm_clean = true;
-                }
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button(s.btn_confirm_clean).clicked() {
-                        self.confirm_clean = false;
-                        self.relay.stop();
-                        let _ = fs::remove_file(&self.env_path);
-                        let _ = fs::remove_file(&self.lines_path);
-                        let _ = fs::remove_file(&self.users_path);
-                        self.cfg = RelayConfig::default();
-                        self.lines.clear();
-                        self.users.clear();
-                        push_log(
-                            &self.logs,
-                            "[manager] deleted relay.env, users.json and lines.json",
-                        );
-                    }
-                    if ui.button(s.btn_cancel).clicked() {
-                        self.confirm_clean = false;
-                    }
-                });
-            }
         });
     }
 }

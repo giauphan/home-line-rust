@@ -30,7 +30,7 @@ jobs:
         with:
           components: clippy
       - name: Strict Clippy (-D warnings)
-        run: cargo clippy -p relay-entry-rs --all-targets --locked -- -D warnings
+        run: cargo clippy -p relay-entry-rs -p win-hwnd-ffi --all-targets --locked -- -D warnings
       - name: Run Unit & Reverse-Tunnel E2E Suite
         run: cargo test -p relay-entry-rs --all-targets --locked
 
@@ -71,13 +71,14 @@ jobs:
           CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target "${TARGET}" -p relay-entry-rs
 
-      - name: Verify & Build single-EXE Windows Desktop App (embedded gateway + UI)
+      - name: Verify, Test & Build single-EXE Windows Desktop App (embedded gateway + tray UI)
         if: runner.os == 'Windows'
         env:
           TARGET: ${{ matrix.target }}
         shell: pwsh
         run: |
-          cargo clippy -p relay-manager --all-targets --locked -- -D warnings
+          cargo clippy -p relay-manager -p win-hwnd-ffi --all-targets --locked -- -D warnings
+          cargo test -p relay-manager --locked
           cargo build --release --locked --target "$env:TARGET" -p relay-manager
 
       - name: Package portable bundle (Linux)
