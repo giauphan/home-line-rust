@@ -1,8 +1,9 @@
 [package]
 name = "relay-manager"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
-description = "Self-contained single-EXE Windows desktop proxy & CGNAT reverse-tunnel gateway manager (Direct Home IP, Multi-Friend Quotas, Anti-SSRF LAN Guard, URnetwork HTTP/SOCKS5 & in-app updater)"
+build = "build.rs"
+description = "Self-contained single-EXE Windows desktop proxy & CGNAT reverse-tunnel gateway manager (System Tray background mode, Windows Auto-Start, Start Menu Pinning, Multi-Friend Quotas, Anti-SSRF LAN Guard & in-app updater)"
 
 [dependencies]
 eframe = "0.29"
@@ -11,4 +12,17 @@ relay-entry-rs = { path = ".." }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "signal"] }
+win-hwnd-ffi = { path = "../win-hwnd-ffi" }
+
+[target.'cfg(windows)'.dependencies]
+tray-icon = "0.19"
+
+[build-dependencies]
+winresource = "0.1"
+
+[package.metadata.winresource]
+ProductName = "Free Home Line"
+FileDescription = "Free Home Line Residential Proxy & CGNAT Gateway"
+OriginalFilename = "FreeHomeLine-Windows-x64.exe"
+LegalCopyright = "Copyright (c) Free Home Line Contributors"

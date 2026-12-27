@@ -5,7 +5,9 @@ mod env_store;
 mod i18n;
 mod process;
 mod tabs;
+mod tabs_system;
 mod updater;
+mod win_shell;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +27,10 @@ use crate::process::{open_folder, push_log, LogBuffer};
 use crate::updater::{
     check_latest_release, cleanup_old_binary, download_and_apply_update, ReleaseInfo,
     CURRENT_VERSION, DEFAULT_REPO,
+};
+use crate::win_shell::{
+    build_app_icon_rgba, cleanup_tray_icon, has_start_menu_shortcut, is_autostart_enabled,
+    parse_cli_mode, CliLaunchMode, TrayAction, TrayController, ICON_DIM,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,9 +52,14 @@ pub(crate) struct AsyncStatus {
     pub(crate) available_update: Option<ReleaseInfo>,
 }
 
-pub(crate) struct EmbeddedRelay {
+struct RelayRuntimeCore {
     rt: Option<tokio::runtime::Runtime>,
     shutdown_tx: Option<oneshot::Sender<()>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct EmbeddedRelay {
+    core: Arc<Mutex<RelayRuntimeCore>>,
     running: Arc<AtomicBool>,
     active_line: Arc<RwLock<String>>,
     logs: LogBuffer,
@@ -65,8 +76,10 @@ impl EmbeddedRelay {
             push_log(&logs, "[err] failed to initialize Tokio async runtime");
         }
         Self {
-            rt,
-            shutdown_tx: None,
+            core: Arc::new(Mutex::new(RelayRuntimeCore {
+                rt,
+                shutdown_tx: None,
+            })),
             running: Arc::new(AtomicBool::new(false)),
             active_line: Arc::new(RwLock::new(String::new())),
             logs,
@@ -77,17 +90,21 @@ impl EmbeddedRelay {
         self.running.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn start(&mut self, settings: Arc<relay_entry_rs::config::Settings>) {
-        if self.is_running() {
+    pub(crate) fn start(&self, settings: Arc<relay_entry_rs::config::Settings>) {
+        if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-        let Some(ref rt) = self.rt else {
+        let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.rt.is_none() {
+            self.running.store(false, Ordering::SeqCst);
             push_log(&self.logs, "[err] runtime unavailable");
             return;
-        };
+        }
         let (tx, rx) = oneshot::channel::<()>();
-        self.shutdown_tx = Some(tx);
-        self.running.store(true, Ordering::SeqCst);
+        guard.shutdown_tx = Some(tx);
+        let Some(ref rt) = guard.rt else {
+            return;
+        };
 
         let running = self.running.clone();
         let active_line = self.active_line.clone();
@@ -117,7 +134,8 @@ impl EmbeddedRelay {
     }
 
     pub(crate) fn set_active_line(&self, id: String) {
-        if let Some(ref rt) = self.rt {
+        let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(ref rt) = guard.rt {
             let active = self.active_line.clone();
             rt.spawn(async move {
                 *active.write().await = id;
@@ -125,18 +143,18 @@ impl EmbeddedRelay {
         }
     }
 
-    pub(crate) fn stop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
+    pub(crate) fn stop(&self) {
+        let tx_opt = self
+            .core
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .shutdown_tx
+            .take();
+        if let Some(tx) = tx_opt {
             let _ = tx.send(());
             self.running.store(false, Ordering::SeqCst);
             push_log(&self.logs, "[gateway] stop requested");
         }
-    }
-}
-
-impl Drop for EmbeddedRelay {
-    fn drop(&mut self) {
-        self.stop();
     }
 }
 
@@ -152,25 +170,29 @@ pub(crate) struct ManagerApp {
     pub(crate) show_token: bool,
     pub(crate) tab: Tab,
     pub(crate) relay: EmbeddedRelay,
+    pub(crate) latest_settings: Arc<Mutex<Arc<relay_entry_rs::config::Settings>>>,
     pub(crate) logs: LogBuffer,
     pub(crate) async_state: Arc<Mutex<AsyncStatus>>,
     pub(crate) update_repo: String,
     pub(crate) update_busy: Arc<AtomicBool>,
     pub(crate) confirm_clean: bool,
+    pub(crate) tray: TrayController,
+    pub(crate) main_hwnd: Option<isize>,
+    pub(crate) window_hidden: Arc<AtomicBool>,
+    pub(crate) force_quit: bool,
+    pub(crate) win_autostart_enabled: bool,
+    pub(crate) win_start_menu_pinned: bool,
 }
 
 impl ManagerApp {
-    fn new() -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, start_hidden: bool) -> Self {
         cleanup_old_binary();
         let root_dir = resolve_root_dir();
         let env_path = root_dir.join("relay.env");
         let lines_path = root_dir.join("lines.json");
         let users_path = root_dir.join("users.json");
         let cfg = RelayConfig::load_from_file(&env_path);
-        let mut lines = load_local_lines(&lines_path);
-        if lines.is_empty() && !lines_path.exists() {
-            lines.push(EditableLine::new_default(1));
-        }
+        let lines = load_local_lines(&lines_path);
         let users = load_editable_users(&users_path);
 
         let logs: LogBuffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(600)));
@@ -179,8 +201,36 @@ impl ManagerApp {
             format!("[manager] portable folder: {}", root_dir.display()),
         );
         let relay = EmbeddedRelay::new(logs.clone());
+        let initial_settings = cfg.to_server_settings(&lines_path, &users_path);
+        let latest_settings = Arc::new(Mutex::new(initial_settings));
 
-        let app = Self {
+        let main_hwnd = win_hwnd_ffi::extract_win32_hwnd(cc);
+        let window_hidden = Arc::new(AtomicBool::new(start_hidden));
+
+        let relay_for_tray = relay.clone();
+        let settings_for_tray = latest_settings.clone();
+        let hidden_for_tray = window_hidden.clone();
+        let tray = TrayController::init(
+            &cc.egui_ctx,
+            main_hwnd,
+            Arc::new(move |act| match act {
+                TrayAction::ShowWindow => {
+                    hidden_for_tray.store(false, Ordering::SeqCst);
+                }
+                TrayAction::StartGateway => {
+                    let s = settings_for_tray
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .clone();
+                    relay_for_tray.start(s);
+                }
+                TrayAction::StopGateway | TrayAction::QuitApp => {
+                    relay_for_tray.stop();
+                }
+            }),
+        );
+
+        let mut app = Self {
             root_dir,
             env_path,
             lines_path,
@@ -192,14 +242,61 @@ impl ManagerApp {
             show_token: false,
             tab: Tab::Dashboard,
             relay,
+            latest_settings,
             logs,
             async_state: Arc::new(Mutex::new(AsyncStatus::default())),
             update_repo: DEFAULT_REPO.to_string(),
             update_busy: Arc::new(AtomicBool::new(false)),
             confirm_clean: false,
+            tray,
+            main_hwnd,
+            window_hidden,
+            force_quit: false,
+            win_autostart_enabled: is_autostart_enabled(),
+            win_start_menu_pinned: has_start_menu_shortcut(),
         };
+
+        if app.cfg.auto_start_relay || start_hidden {
+            let settings = app
+                .cfg
+                .to_server_settings(&app.lines_path, &app.users_path);
+            *app.latest_settings
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = settings.clone();
+            app.relay.start(settings);
+        }
+        if start_hidden {
+            push_log(
+                &app.logs,
+                "[tray] launched silently in Windows System Tray (--minimized)",
+            );
+        }
+        app.tray
+            .sync_status(app.relay.is_running(), app.lang == Lang::Vi);
         app.trigger_update_check(true);
         app
+    }
+
+    pub(crate) fn hide_to_tray(&self, ctx: &egui::Context) {
+        if !self.tray.is_available() {
+            return;
+        }
+        self.window_hidden.store(true, Ordering::SeqCst);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if let Some(hwnd) = self.main_hwnd {
+            win_hwnd_ffi::hide_hwnd(hwnd);
+        }
+        push_log(
+            &self.logs,
+            "[tray] minimized to Windows System Tray (Gateway keeps running in background)",
+        );
+    }
+
+    pub(crate) fn quit_completely(&mut self, ctx: &egui::Context) {
+        self.force_quit = true;
+        self.relay.stop();
+        cleanup_tray_icon();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
     pub(crate) fn set_action_msg(&self, msg: impl Into<String>) {
@@ -225,6 +322,12 @@ impl ManagerApp {
             .save_to_file(&self.env_path, &self.lines_path, &self.users_path)
         {
             Ok(()) => {
+                *self
+                    .latest_settings
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = self
+                    .cfg
+                    .to_server_settings(&self.lines_path, &self.users_path);
                 let msg = "Saved relay.env, users.json & lines.json";
                 push_log(&self.logs, format!("[manager] {msg}"));
                 self.set_action_msg(msg);
@@ -241,6 +344,10 @@ impl ManagerApp {
         let settings = self
             .cfg
             .to_server_settings(&self.lines_path, &self.users_path);
+        *self
+            .latest_settings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = settings.clone();
         self.relay.start(settings);
     }
 
@@ -382,6 +489,7 @@ impl ManagerApp {
         }
         self.save_all();
         self.relay.stop();
+        cleanup_tray_icon();
 
         let state = self.async_state.clone();
         let logs = self.logs.clone();
@@ -425,10 +533,57 @@ impl ManagerApp {
     }
 }
 
+impl Drop for ManagerApp {
+    fn drop(&mut self) {
+        self.relay.stop();
+        cleanup_tray_icon();
+    }
+}
+
 impl eframe::App for ManagerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        ctx.request_repaint_after(Duration::from_millis(250));
+        for act in self.tray.poll_actions() {
+            match act {
+                TrayAction::ShowWindow => {
+                    self.window_hidden.store(false, Ordering::SeqCst);
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::StartGateway => {
+                    if !self.relay.is_running() {
+                        self.start_relay();
+                    }
+                }
+                TrayAction::StopGateway => {
+                    self.relay.stop();
+                }
+                TrayAction::QuitApp => {
+                    self.quit_completely(ctx);
+                    return;
+                }
+            }
+        }
+
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.force_quit
+            && self.cfg.close_to_tray
+            && self.tray.is_available()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.hide_to_tray(ctx);
+        }
+
         let is_running = self.relay.is_running();
+        self.tray.sync_status(is_running, self.lang == Lang::Vi);
+
+        let poll_ms = if self.window_hidden.load(Ordering::Relaxed) {
+            2000
+        } else {
+            250
+        };
+        ctx.request_repaint_after(Duration::from_millis(poll_ms));
+
         let s = tr(self.lang);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
@@ -454,9 +609,19 @@ impl eframe::App for ManagerApp {
                     .available_update
                     .clone();
                 let mut trigger_top_upgrade: Option<ReleaseInfo> = None;
+                let mut trigger_hide = false;
+                let mut trigger_quit = false;
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.selectable_value(&mut self.lang, Lang::Vi, Lang::Vi.label());
                     ui.selectable_value(&mut self.lang, Lang::En, Lang::En.label());
+                    ui.separator();
+                    if ui.small_button(s.btn_quit_app).clicked() {
+                        trigger_quit = true;
+                    }
+                    if self.tray.is_available() && ui.small_button(s.btn_hide_tray).clicked() {
+                        trigger_hide = true;
+                    }
                     ui.separator();
                     if let Some(info) = avail_top {
                         let busy = self.update_busy.load(Ordering::Relaxed);
@@ -480,6 +645,12 @@ impl eframe::App for ManagerApp {
                 });
                 if let Some(info) = trigger_top_upgrade {
                     self.trigger_upgrade(info);
+                }
+                if trigger_hide {
+                    self.hide_to_tray(ctx);
+                }
+                if trigger_quit {
+                    self.quit_completely(ctx);
                 }
             });
         });
@@ -539,19 +710,62 @@ fn install_system_fonts(ctx: &egui::Context) {
     }
 }
 
+fn run_headless_daemon() {
+    let root_dir = resolve_root_dir();
+    let env_path = root_dir.join("relay.env");
+    let lines_path = root_dir.join("lines.json");
+    let users_path = root_dir.join("users.json");
+    let cfg = RelayConfig::load_from_file(&env_path);
+    let settings = cfg.to_server_settings(&lines_path, &users_path);
+    let initial_line = settings.active_line.clone();
+
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .worker_threads(2)
+        .build()
+    else {
+        return;
+    };
+
+    rt.block_on(async move {
+        let (tx, rx) = oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let _ = tokio::signal::ctrl_c().await;
+            let _ = tx.send(());
+        });
+        let active_line = Arc::new(RwLock::new(initial_line));
+        let _ = relay_entry_rs::run_server(settings, active_line, false, rx).await;
+    });
+}
+
 fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+    let mode = parse_cli_mode(&args);
+    if mode == CliLaunchMode::HeadlessDaemon {
+        run_headless_daemon();
+        return Ok(());
+    }
+
+    let start_hidden = mode == CliLaunchMode::MinimizedToTray;
+    let icon = egui::IconData {
+        rgba: build_app_icon_rgba(),
+        width: ICON_DIM,
+        height: ICON_DIM,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([980.0, 660.0])
-            .with_min_inner_size([780.0, 520.0]),
+            .with_min_inner_size([780.0, 520.0])
+            .with_visible(!start_hidden)
+            .with_icon(Arc::new(icon)),
         ..Default::default()
     };
     eframe::run_native(
         "Free Home Line",
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             install_system_fonts(&cc.egui_ctx);
-            Ok(Box::new(ManagerApp::new()))
+            Ok(Box::new(ManagerApp::new(cc, start_hidden)))
         }),
     )
 }

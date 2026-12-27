@@ -178,6 +178,7 @@ pub fn load_local_lines(path: &Path) -> Vec<EditableLine> {
     let mut list: Vec<EditableLine> = cfg
         .lines
         .into_iter()
+        .filter(|(_, l)| !l.ur_host.trim().is_empty())
         .map(|(id, l)| EditableLine {
             id,
             path: l.path,
@@ -194,7 +195,8 @@ pub fn save_local_lines(path: &Path, list: &[EditableLine]) -> Result<(), String
     let mut map = HashMap::new();
     for item in list {
         let id = item.id.trim();
-        if id.is_empty() {
+        let host = item.ur_host.trim();
+        if id.is_empty() || host.is_empty() {
             continue;
         }
         let port = item.ur_port.trim().parse::<u16>().unwrap_or(443);
@@ -208,7 +210,7 @@ pub fn save_local_lines(path: &Path, list: &[EditableLine]) -> Result<(), String
             RemoteLine {
                 uuid: item.uuid.trim().to_string(),
                 path: ws_path,
-                ur_host: item.ur_host.trim().to_string(),
+                ur_host: host.to_string(),
                 ur_port: port,
             },
         );
@@ -226,6 +228,8 @@ pub struct RelayConfig {
     pub local_socks_port: String,
     pub allow_lan: bool,
     pub block_private_egress: bool,
+    pub auto_start_relay: bool,
+    pub close_to_tray: bool,
     pub active_line: String,
     pub proxy_user: String,
     pub proxy_pass: String,
@@ -259,6 +263,8 @@ impl Default for RelayConfig {
             local_socks_port: "10808".to_string(),
             allow_lan: false,
             block_private_egress: true,
+            auto_start_relay: true,
+            close_to_tray: true,
             active_line: String::new(),
             proxy_user: String::new(),
             proxy_pass: String::new(),
@@ -320,6 +326,12 @@ impl RelayConfig {
         }
         if let Some(v) = map.get("BLOCK_PRIVATE_EGRESS") {
             cfg.block_private_egress = parse_bool(v);
+        }
+        if let Some(v) = map.get("AUTO_START_RELAY") {
+            cfg.auto_start_relay = parse_bool(v);
+        }
+        if let Some(v) = map.get("CLOSE_TO_TRAY") {
+            cfg.close_to_tray = parse_bool(v);
         }
         if let Some(v) = map.get("ACTIVE_LINE") {
             cfg.active_line = v.clone();
@@ -410,7 +422,7 @@ impl RelayConfig {
     ) -> Result<(), String> {
         let config_url = self.effective_config_url(lines_json_path);
         let mut out = String::new();
-        out.push_str("# Managed by Free Home Line Manager v0.6.0\n");
+        out.push_str("# Managed by Free Home Line Manager v0.7.0\n");
         out.push_str(&format!("PORT={}\n", self.port.trim()));
         out.push_str(&format!(
             "LOCAL_HTTP_PORT={}\n",
@@ -427,6 +439,14 @@ impl RelayConfig {
         out.push_str(&format!(
             "BLOCK_PRIVATE_EGRESS={}\n",
             if self.block_private_egress { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "AUTO_START_RELAY={}\n",
+            if self.auto_start_relay { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "CLOSE_TO_TRAY={}\n",
+            if self.close_to_tray { 1 } else { 0 }
         ));
         if !self.active_line.trim().is_empty() {
             out.push_str(&format!("ACTIVE_LINE={}\n", self.active_line.trim()));
@@ -576,4 +596,42 @@ pub fn resolve_root_dir() -> PathBuf {
         }
     }
     std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{generate_uuid_v4, load_local_lines, save_local_lines, EditableLine, RelayConfig};
+
+    #[test]
+    fn test_relay_config_v070_tray_and_autostart_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("homeline_test_{}", generate_uuid_v4()));
+        let _ = std::fs::create_dir_all(&dir);
+        let env_p = dir.join("relay.env");
+        let lines_p = dir.join("lines.json");
+        let users_p = dir.join("users.json");
+
+        let mut cfg = RelayConfig::default();
+        assert!(cfg.auto_start_relay);
+        assert!(cfg.close_to_tray);
+
+        cfg.auto_start_relay = false;
+        cfg.close_to_tray = true;
+        cfg.save_to_file(&env_p, &lines_p, &users_p)
+            .expect("save env");
+
+        let loaded = RelayConfig::load_from_file(&env_p);
+        assert!(!loaded.auto_start_relay);
+        assert!(loaded.close_to_tray);
+
+        let empty_line = EditableLine::new_default(1);
+        let mut valid_line = EditableLine::new_default(2);
+        valid_line.ur_host = "edge.example.com".to_string();
+        save_local_lines(&lines_p, &[empty_line, valid_line]).expect("save lines");
+
+        let loaded_lines = load_local_lines(&lines_p);
+        assert_eq!(loaded_lines.len(), 1);
+        assert_eq!(loaded_lines[0].ur_host, "edge.example.com");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

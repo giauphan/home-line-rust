@@ -1,10 +1,23 @@
-# Free Home Line v0.6.0 — Home Residential Proxy & CGNAT Reverse-Tunnel Gateway
+# Free Home Line v0.7.0 — Home Residential Proxy & CGNAT Reverse-Tunnel Gateway
 
 Zero-trust Rust residential/home proxy & multiplexed CGNAT reverse-tunnel gateway packaged as a **single self-contained Windows desktop app (`FreeHomeLine-Windows-x64.exe`)** and **static Linux binaries (`relay-entry-rs` amd64 & arm64)**.
 
 Safely expose your **home fiber IP (Viettel / VNPT / FPT / global ISPs)** to external automation tools (**Google Colab, Camoufox, Playwright, scrapers**) and **friends** as standard **HTTP (`10809`)** and **SOCKS5 (`10808`)** proxies — **without router port forwarding, without `frp`, without Docker, and without exposing your `192.168.x.x` Home LAN**.
 
-## What's New in v0.6.0
+## What's New in v0.7.0
+- **Native Windows System Tray Background Mode (`CLOSE_TO_TRAY=1`):**
+  - Clicking `[X]` or **Hide to Tray (`Ẩn Xuống Khay`)** removes the window from the Windows Taskbar completely while keeping the embedded Tokio Gateway & CGNAT Reverse Tunnel running silently in the System Tray.
+  - Left-click / double-click the System Tray icon to restore & focus the dashboard instantly, or right-click for **Open / Start Gateway / Stop Gateway / Quit**.
+- **Auto-Start Gateway on Launch & Silent Boot CLI Flags (`--minimized` / `--headless`):**
+  - `AUTO_START_RELAY=1` (on by default): launching `FreeHomeLine-Windows-x64.exe` starts the Gateway & Reverse Tunnel automatically without requiring a manual click.
+  - `--minimized` (or `--tray` / `--background`) boots hidden directly into the System Tray.
+  - `--headless` (or `--service`) runs the pure Tokio daemon without opening any GUI/OpenGL context.
+- **1-Click Windows Startup, Start Menu Pinning & Local AppData Install:**
+  - Toggle **Run with Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` -> `--minimized`)** with zero UAC admin prompt.
+  - 1-click **Add to Start Menu (`Free Home Line.lnk`)**, **Install to Local PC (`%LOCALAPPDATA%\FreeHomeLine`) & Add to Start Menu** (ideal when downloaded into temporary or cloud-drive folders), **Create Desktop Shortcut**, and **1-click Remove Shortcuts & Startup** cleanup.
+  - Embedded procedural `64x64` 32-bit RGBA Home-Tunnel `.ico` resource in `FreeHomeLine-Windows-x64.exe`.
+
+## Core Capabilities (v0.6.0+)
 - **Built-in CGNAT Reverse Tunnel (`VPS Hub` <-> `Home Agent`, Zero-Router / Zero-FRP):**
   - Run the exact same binary on a public VPS (`TUNNEL_SECRET=...`) and on your Home PC (`TUNNEL_HUB_URL=ws://YOUR_VPS_IP:3000/_tunnel/ws` or `wss://...`).
   - Multiplexes concurrent TCP streams over an outbound WebSocket connection with bounded backpressure, RTT heartbeat telemetry, auto-reconnect, and multi-home agent routing (`home`, `agent:home-viettel`, `agent:home-fpt`).
@@ -16,16 +29,7 @@ Safely expose your **home fiber IP (Viettel / VNPT / FPT / global ISPs)** to ext
   - Built-in sliding-window **Per-IP Fail2Ban Jail** (`AUTH_MAX_FAILURES=8`, `AUTH_BAN_SECS=300`) stops internet password scanners automatically.
 - **Elite Anonymity & Flexible Username Routing Suffixes:**
   - Strips `Proxy-*`, `Via`, `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, and custom hop-by-hop headers.
-  - Per-request routing via username suffixes:
-    - `user:pass` -> default active route
-    - `user-home:pass` -> route via connected Home Reverse-Tunnel Agent
-    - `user-agent-hcm1:pass` -> target a specific Home Agent `hcm1`
-    - `user-direct:pass` -> direct local egress
-    - `user-sid-browser42:pass` -> deterministic sticky session across agents/lines
-- **Control-Plane Admin & Telemetry API (`X-Admin-Token`):**
-  - `GET /healthz` (public liveness)
-  - `GET /_admin/stats` (per-friend bandwidth, active connections, connected Home Agents & RTT, banned IPs)
-  - `GET / POST /_admin/users`, `DELETE /_admin/users/{username}`, `POST /_admin/users/{username}/reset-quota`, `POST /_admin/switch-line`
+  - Per-request routing via username suffixes: `user:pass`, `user-home:pass`, `user-agent-hcm1:pass`, `user-direct:pass`, `user-sid-browser42:pass`.
 
 ## Topology Quick Start (Bypassing CGNAT for Tools & Friends)
 
@@ -48,7 +52,7 @@ Open **`FreeHomeLine-Windows-x64.exe`** -> **Settings (`Cài Đặt & Tunnel`)**
 - **Tunnel Shared Secret (`TUNNEL_SECRET`)**: same secret as VPS
 - **Home Agent ID (`TUNNEL_AGENT_ID`)**: `home-main`
 - **Protect Home LAN (`BLOCK_PRIVATE_EGRESS`)**: Enabled (`1`)
-- Click **Start Gateway** — your home fiber IP is now live through your VPS with zero router configuration!
+- Enable **Run with Windows (`Tự chạy ngầm cùng Windows`)** and click **Add to Start Menu (`Thêm Vào Start Menu`)** — your home fiber IP stays online silently in the Windows System Tray!
 
 ### 3. Test from Colab, Automation Tools, or Friend's Browser
 ```bash
