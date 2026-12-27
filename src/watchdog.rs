@@ -64,8 +64,16 @@ impl DegradeWatchdog {
             }
         }
         let rate = if n > 0 { ok as f64 / n as f64 } else { 1.0 };
-        let slow_share = if n > 0 { slow_or_fail as f64 / n as f64 } else { 0.0 };
-        let span = if n > 0 { t_ms.saturating_sub(oldest) } else { 0 };
+        let slow_share = if n > 0 {
+            slow_or_fail as f64 / n as f64
+        } else {
+            0.0
+        };
+        let span = if n > 0 {
+            t_ms.saturating_sub(oldest)
+        } else {
+            0
+        };
         (n, rate, slow_share, span)
     }
 
@@ -171,7 +179,11 @@ impl Watchdog {
             return;
         }
         if let Some(ref mutex) = self.degrade {
-            let verdict = mutex.lock().unwrap().record(self.now_ms(), ok, ms);
+            let verdict =
+                mutex
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .record(self.now_ms(), ok, ms);
             if let Some(v) = verdict {
                 self.try_self_heal(format!("dial path {v} (sliding-window trigger)"));
             }

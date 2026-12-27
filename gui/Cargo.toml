@@ -1,8 +1,8 @@
 [package]
 name = "relay-manager"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-description = "Self-contained single-EXE Windows desktop proxy manager (Direct Home IP + URnetwork HTTP/SOCKS5 with Auth, VLESS relay & in-app updater)"
+description = "Self-contained single-EXE Windows desktop proxy & CGNAT reverse-tunnel gateway manager (Direct Home IP, Multi-Friend Quotas, Anti-SSRF LAN Guard, URnetwork HTTP/SOCKS5 & in-app updater)"
 
 [dependencies]
 eframe = "0.29"

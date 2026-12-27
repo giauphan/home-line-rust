@@ -12,9 +12,8 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 
-/// Lightweight .env loader (no external crate needed).
-/// Reads `relay.env` or `.env` next to the binary or in the current working directory.
-/// Existing process environment variables always take precedence.
+use crate::security::{is_forbidden_egress_ip, EgressPolicy};
+
 pub fn load_dotenv() {
     let mut candidates = Vec::new();
     if let Ok(exe) = env::current_exe() {
@@ -53,10 +52,24 @@ pub struct Settings {
     pub port: u16,
     pub local_http_port: u16,
     pub local_socks_port: u16,
+    pub bind_ephemeral_for_test: bool,
     pub allow_lan: bool,
     pub active_line: String,
     pub proxy_user: String,
     pub proxy_pass: String,
+    pub users_file: String,
+    pub admin_token: String,
+    pub tunnel_secret: String,
+    pub tunnel_hub_url: String,
+    pub tunnel_agent_id: String,
+    pub block_private_egress: bool,
+    pub allow_loopback_egress: bool,
+    pub blocked_ports: String,
+    pub max_global_conns: usize,
+    pub handshake_timeout_ms: u64,
+    pub relay_idle_timeout_ms: u64,
+    pub auth_max_failures: usize,
+    pub auth_ban_secs: u64,
     pub config_url: String,
     pub config_host: Option<String>,
     pub config_token: String,
@@ -105,36 +118,111 @@ fn env_f64(name: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+fn env_bool(name: &str, default: bool) -> bool {
+    match env::var(name) {
+        Ok(v) => {
+            let s = v.trim();
+            !(s == "0" || s.eq_ignore_ascii_case("false") || s.eq_ignore_ascii_case("off"))
+        }
+        Err(_) => default,
+    }
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            port: 3000,
+            local_http_port: 10809,
+            local_socks_port: 10808,
+            bind_ephemeral_for_test: false,
+            allow_lan: false,
+            active_line: String::new(),
+            proxy_user: String::new(),
+            proxy_pass: String::new(),
+            users_file: "users.json".to_string(),
+            admin_token: String::new(),
+            tunnel_secret: String::new(),
+            tunnel_hub_url: String::new(),
+            tunnel_agent_id: "home-main".to_string(),
+            block_private_egress: true,
+            allow_loopback_egress: false,
+            blocked_ports: String::new(),
+            max_global_conns: 1024,
+            handshake_timeout_ms: 10_000,
+            relay_idle_timeout_ms: 300_000,
+            auth_max_failures: 8,
+            auth_ban_secs: 300,
+            config_url: "lines.json".to_string(),
+            config_host: None,
+            config_token: String::new(),
+            selfprobe_ms: 60_000,
+            selfprobe_target: "www.gstatic.com:443".to_string(),
+            dial_timeout_ms: 45_000,
+            selfheal_fail_threshold: 5,
+            selfheal_min_uptime_ms: 300_000,
+            selfheal_degrade: true,
+            degrade_w1_ms: 8 * 60 * 1000,
+            degrade_w1_min: 10,
+            degrade_w1_rate: 0.10,
+            degrade_w2_ms: 20 * 60 * 1000,
+            degrade_w2_min: 15,
+            degrade_w2_rate: 0.30,
+            degrade_w2_span_ms: 15 * 60 * 1000,
+            degrade_slow_ms: 3000,
+            degrade_slow_share: 0.75,
+            dial_race: true,
+            dial_race_max: 3,
+            dial_hedge_ms: 500,
+            warm_pool: true,
+            warm_pool_size: 2,
+            warm_max_age_ms: 60_000,
+        }
+    }
+}
+
 impl Settings {
     pub fn from_env() -> Self {
         let config_url = env::var("CONFIG_URL").unwrap_or_else(|_| "lines.json".to_string());
-        let config_host = Url::parse(&config_url)
-            .ok()
-            .and_then(|u| {
-                u.host_str().map(|h| match u.port() {
-                    Some(p) => format!("{h}:{p}"),
-                    None => h.to_string(),
-                })
-            });
+        let config_host = Url::parse(&config_url).ok().and_then(|u| {
+            u.host_str().map(|h| match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h.to_string(),
+            })
+        });
 
         Self {
             port: env_u64("PORT", 3000) as u16,
             local_http_port: env_u64("LOCAL_HTTP_PORT", 10809) as u16,
             local_socks_port: env_u64("LOCAL_SOCKS_PORT", 10808) as u16,
-            allow_lan: env_u64("ALLOW_LAN", 0) != 0,
+            bind_ephemeral_for_test: false,
+            allow_lan: env_bool("ALLOW_LAN", false),
             active_line: env::var("ACTIVE_LINE").unwrap_or_default(),
             proxy_user: env::var("PROXY_USER").unwrap_or_default(),
             proxy_pass: env::var("PROXY_PASS").unwrap_or_default(),
+            users_file: env::var("USERS_FILE").unwrap_or_else(|_| "users.json".to_string()),
+            admin_token: env::var("ADMIN_TOKEN").unwrap_or_default(),
+            tunnel_secret: env::var("TUNNEL_SECRET").unwrap_or_default(),
+            tunnel_hub_url: env::var("TUNNEL_HUB_URL").unwrap_or_default(),
+            tunnel_agent_id: env::var("TUNNEL_AGENT_ID")
+                .unwrap_or_else(|_| "home-main".to_string()),
+            block_private_egress: env_bool("BLOCK_PRIVATE_EGRESS", true),
+            allow_loopback_egress: false,
+            blocked_ports: env::var("BLOCKED_PORTS").unwrap_or_default(),
+            max_global_conns: env_usize("MAX_GLOBAL_CONNS", 1024).max(8),
+            handshake_timeout_ms: env_u64("HANDSHAKE_TIMEOUT_MS", 10_000).max(500),
+            relay_idle_timeout_ms: env_u64("RELAY_IDLE_TIMEOUT_MS", 300_000).max(1_000),
+            auth_max_failures: env_usize("AUTH_MAX_FAILURES", 8),
+            auth_ban_secs: env_u64("AUTH_BAN_SECS", 300),
             config_url,
             config_host,
             config_token: env::var("CONFIG_TOKEN").unwrap_or_default(),
             selfprobe_ms: env_u64("SELFPROBE_MS", 60 * 1000),
             selfprobe_target: env::var("SELFPROBE_TARGET")
                 .unwrap_or_else(|_| "www.gstatic.com:443".to_string()),
-            dial_timeout_ms: env_u64("DIAL_TIMEOUT_MS", 45_000),
-            selfheal_fail_threshold: env_usize("SELFHEAL_FAIL_THRESHOLD", 5),
+            dial_timeout_ms: env_u64("DIAL_TIMEOUT_MS", 45_000).max(500),
+            selfheal_fail_threshold: env_usize("SELFHEAL_FAIL_THRESHOLD", 5).max(1),
             selfheal_min_uptime_ms: env_u64("SELFHEAL_MIN_UPTIME_MS", 5 * 60 * 1000),
-            selfheal_degrade: env_u64("SELFHEAL_DEGRADE", 1) != 0,
+            selfheal_degrade: env_bool("SELFHEAL_DEGRADE", true),
             degrade_w1_ms: env_u64("DEGRADE_W1_MS", 8 * 60 * 1000),
             degrade_w1_min: env_usize("DEGRADE_W1_MIN", 10),
             degrade_w1_rate: env_f64("DEGRADE_W1_RATE", 0.10),
@@ -144,13 +232,18 @@ impl Settings {
             degrade_w2_span_ms: env_u64("DEGRADE_W2_SPAN_MS", 15 * 60 * 1000),
             degrade_slow_ms: env_u64("DEGRADE_SLOW_MS", 3000),
             degrade_slow_share: env_f64("DEGRADE_SLOW_SHARE", 0.75),
-            dial_race: env_u64("DIAL_RACE", 1) != 0,
+            dial_race: env_bool("DIAL_RACE", true),
             dial_race_max: env_usize("DIAL_RACE_MAX", 3).max(1),
             dial_hedge_ms: env_u64("DIAL_HEDGE_MS", 500),
-            warm_pool: env_u64("WARM_POOL", 1) != 0,
+            warm_pool: env_bool("WARM_POOL", true),
             warm_pool_size: env_usize("WARM_POOL_SIZE", 2),
             warm_max_age_ms: env_u64("WARM_MAX_AGE_MS", 60 * 1000),
         }
+    }
+
+    pub fn build_egress_policy(&self) -> EgressPolicy {
+        EgressPolicy::from_config(self.block_private_egress, &self.blocked_ports)
+            .with_loopback_allowed(self.allow_loopback_egress)
     }
 }
 
@@ -192,14 +285,14 @@ pub fn parse_uuid_bytes(u: &str) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[i] = u8::from_str_radix(s, 16).ok()?;
     }
     Some(out)
 }
 
-fn parse_lines_json(buf: &[u8]) -> Result<HashMap<String, Arc<Line>>, String> {
+pub fn parse_lines_json(buf: &[u8]) -> Result<HashMap<String, Arc<Line>>, String> {
     let cfg: RemoteConfig = serde_json::from_slice(buf).map_err(|e| {
         let snippet = String::from_utf8_lossy(&buf[..buf.len().min(80)]);
         format!("parse error ({e}) body: {snippet}")
@@ -249,6 +342,23 @@ fn host_with_optional_port(url: &Url) -> Option<String> {
     })
 }
 
+fn validate_remote_config_url(url: &Url, settings: &Settings) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("CONFIG_URL must use http or https".to_string());
+    }
+    if settings.block_private_egress {
+        if let Some(host) = url.host_str() {
+            let clean = host.trim_start_matches('[').trim_end_matches(']');
+            if let Ok(ip) = clean.parse() {
+                if is_forbidden_egress_ip(ip, settings.allow_loopback_egress) {
+                    return Err(format!("CONFIG_URL target IP {ip} blocked by SSRF guard"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn fetch_config_once(
     client: &reqwest::Client,
     settings: &Settings,
@@ -264,6 +374,7 @@ async fn fetch_config_once(
         Url::parse(&settings.config_url).map_err(|e| format!("invalid CONFIG_URL: {e}"))?;
 
     for hop in 0..=3 {
+        validate_remote_config_url(&current, settings)?;
         let mut headers = HeaderMap::new();
         headers.insert(USER_AGENT, HeaderValue::from_static("relay-entry-rs"));
 
@@ -332,16 +443,21 @@ where
     F: Fn(Vec<Arc<Line>>) + Send + Sync + 'static,
 {
     if settings.config_url.is_empty() {
-        eprintln!("CONFIG_URL not set; no lines will be loaded");
         return None;
     }
 
     let is_local = !is_remote_url(&settings.config_url);
-    let client = reqwest::Client::builder()
+    let client = match reqwest::Client::builder()
         .redirect(Policy::none())
         .timeout(Duration::from_secs(15))
         .build()
-        .expect("failed to build reqwest client");
+    {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed to build config HTTP client: {e}");
+            return None;
+        }
+    };
 
     Some(tokio::spawn(async move {
         let mut fetch_failures: usize = 0;
@@ -358,7 +474,8 @@ where
                             .map(|l| (&l.id, &l.ur_host, l.ur_port))
                             .collect::<Vec<_>>()
                     );
-                    let changed = !is_local || last_local_signature.as_deref() != Some(sig.as_str());
+                    let changed =
+                        !is_local || last_local_signature.as_deref() != Some(sig.as_str());
                     if changed {
                         let line_list: Vec<Arc<Line>> = next.values().cloned().collect();
                         *lines.write().await = next;
@@ -372,7 +489,7 @@ where
                 }
                 Err(reason) => {
                     fetch_failures += 1;
-                    if !is_local || fetch_failures == 1 || fetch_failures % 20 == 0 {
+                    if !is_local {
                         eprintln!(
                             "config fetch failed: {reason} (consecutive failures: {fetch_failures})"
                         );

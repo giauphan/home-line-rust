@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use relay_entry_rs::auth::{load_users_from_disk, save_users_to_disk, TenantConfig};
 use relay_entry_rs::config::{RemoteConfig, RemoteLine, Settings};
 use reqwest::Url;
 
@@ -46,13 +47,101 @@ impl EditableLine {
     }
 }
 
-/// Zero-dependency RFC 4122 UUIDv4 generator using system entropy + xorshift64*.
+#[derive(Debug, Clone)]
+pub struct EditableUser {
+    pub username: String,
+    pub password: String,
+    pub enabled: bool,
+    pub max_conns: String,
+    pub quota_gb: String,
+    pub rate_limit_kbps: String,
+    pub note: String,
+}
+
+impl EditableUser {
+    pub fn new_default(index: usize) -> Self {
+        Self {
+            username: format!("friend{index}"),
+            password: generate_short_token(),
+            enabled: true,
+            max_conns: "32".to_string(),
+            quota_gb: "10".to_string(),
+            rate_limit_kbps: "2048".to_string(),
+            note: "Friend / Tool".to_string(),
+        }
+    }
+
+    pub fn to_tenant(&self) -> TenantConfig {
+        let max_conns = self.max_conns.trim().parse::<usize>().unwrap_or(0);
+        let gb = self.quota_gb.trim().parse::<f64>().unwrap_or(0.0);
+        let quota_bytes = if gb > 0.0 && gb.is_finite() {
+            (gb * 1024.0 * 1024.0 * 1024.0) as u64
+        } else {
+            0
+        };
+        let rate_limit_kbps = self.rate_limit_kbps.trim().parse::<u64>().unwrap_or(0);
+        TenantConfig {
+            username: self.username.trim().to_string(),
+            password: self.password.clone(),
+            enabled: self.enabled,
+            max_conns,
+            quota_bytes,
+            rate_limit_kbps,
+            expires_at: None,
+            allowed_routes: Vec::new(),
+            note: self.note.trim().to_string(),
+        }
+    }
+
+    pub fn from_tenant(t: TenantConfig) -> Self {
+        let gb = if t.quota_bytes == 0 {
+            "0".to_string()
+        } else {
+            format!("{:.2}", (t.quota_bytes as f64) / (1024.0 * 1024.0 * 1024.0))
+        };
+        Self {
+            username: t.username,
+            password: t.password,
+            enabled: t.enabled,
+            max_conns: t.max_conns.to_string(),
+            quota_gb: gb,
+            rate_limit_kbps: t.rate_limit_kbps.to_string(),
+            note: t.note,
+        }
+    }
+}
+
+pub fn load_editable_users(path: &Path) -> Vec<EditableUser> {
+    load_users_from_disk(path)
+        .unwrap_or_default()
+        .into_iter()
+        .map(EditableUser::from_tenant)
+        .collect()
+}
+
+pub fn save_editable_users(path: &Path, list: &[EditableUser]) -> Result<(), String> {
+    let tenants: Vec<TenantConfig> = list
+        .iter()
+        .filter(|u| !u.username.trim().is_empty() && !u.password.is_empty())
+        .map(EditableUser::to_tenant)
+        .collect();
+    save_users_to_disk(path, &tenants)
+}
+
+pub fn generate_short_token() -> String {
+    let u = generate_uuid_v4();
+    u.chars().filter(|c| *c != '-').take(16).collect()
+}
+
 pub fn generate_uuid_v4() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mut state = (nanos as u64) ^ ((nanos >> 64) as u64) ^ (std::process::id() as u64).rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
+    let mut state = (nanos as u64)
+        ^ ((nanos >> 64) as u64)
+        ^ (std::process::id() as u64).rotate_left(17)
+        ^ 0x9E37_79B9_7F4A_7C15;
     if state == 0 {
         state = 0xDEAD_BEEF_CAFE_BABE;
     }
@@ -67,8 +156,8 @@ pub fn generate_uuid_v4() -> String {
     let mut bytes = [0u8; 16];
     bytes[..8].copy_from_slice(&a);
     bytes[8..].copy_from_slice(&b);
-    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
-    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant 1
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
         bytes[0], bytes[1], bytes[2], bytes[3],
@@ -136,10 +225,15 @@ pub struct RelayConfig {
     pub local_http_port: String,
     pub local_socks_port: String,
     pub allow_lan: bool,
+    pub block_private_egress: bool,
     pub active_line: String,
     pub proxy_user: String,
     pub proxy_pass: String,
     pub public_host: String,
+    pub tunnel_hub_url: String,
+    pub tunnel_secret: String,
+    pub tunnel_agent_id: String,
+    pub admin_token: String,
     pub remote_config_url: String,
     pub config_token: String,
     pub dial_timeout_ms: String,
@@ -164,10 +258,15 @@ impl Default for RelayConfig {
             local_http_port: "10809".to_string(),
             local_socks_port: "10808".to_string(),
             allow_lan: false,
+            block_private_egress: true,
             active_line: String::new(),
             proxy_user: String::new(),
             proxy_pass: String::new(),
             public_host: String::new(),
+            tunnel_hub_url: String::new(),
+            tunnel_secret: String::new(),
+            tunnel_agent_id: "home-main".to_string(),
+            admin_token: String::new(),
             remote_config_url: String::new(),
             config_token: String::new(),
             dial_timeout_ms: "45000".to_string(),
@@ -206,6 +305,7 @@ impl RelayConfig {
             }
         }
 
+        let parse_bool = |v: &str| v != "0" && !v.eq_ignore_ascii_case("false");
         if let Some(v) = map.get("PORT") {
             cfg.port = v.clone();
         }
@@ -216,7 +316,10 @@ impl RelayConfig {
             cfg.local_socks_port = v.clone();
         }
         if let Some(v) = map.get("ALLOW_LAN") {
-            cfg.allow_lan = v != "0" && v.to_lowercase() != "false";
+            cfg.allow_lan = parse_bool(v);
+        }
+        if let Some(v) = map.get("BLOCK_PRIVATE_EGRESS") {
+            cfg.block_private_egress = parse_bool(v);
         }
         if let Some(v) = map.get("ACTIVE_LINE") {
             cfg.active_line = v.clone();
@@ -229,6 +332,18 @@ impl RelayConfig {
         }
         if let Some(v) = map.get("PUBLIC_HOST") {
             cfg.public_host = v.clone();
+        }
+        if let Some(v) = map.get("TUNNEL_HUB_URL") {
+            cfg.tunnel_hub_url = v.clone();
+        }
+        if let Some(v) = map.get("TUNNEL_SECRET") {
+            cfg.tunnel_secret = v.clone();
+        }
+        if let Some(v) = map.get("TUNNEL_AGENT_ID") {
+            cfg.tunnel_agent_id = v.clone();
+        }
+        if let Some(v) = map.get("ADMIN_TOKEN") {
+            cfg.admin_token = v.clone();
         }
         if let Some(v) = map.get("CONFIG_URL") {
             if v.starts_with("http://") || v.starts_with("https://") {
@@ -245,7 +360,7 @@ impl RelayConfig {
             cfg.dial_timeout_ms = v.clone();
         }
         if let Some(v) = map.get("DIAL_RACE") {
-            cfg.dial_race = v != "0" && v.to_lowercase() != "false";
+            cfg.dial_race = parse_bool(v);
         }
         if let Some(v) = map.get("DIAL_RACE_MAX") {
             cfg.dial_race_max = v.clone();
@@ -254,7 +369,7 @@ impl RelayConfig {
             cfg.dial_hedge_ms = v.clone();
         }
         if let Some(v) = map.get("WARM_POOL") {
-            cfg.warm_pool = v != "0" && v.to_lowercase() != "false";
+            cfg.warm_pool = parse_bool(v);
         }
         if let Some(v) = map.get("WARM_POOL_SIZE") {
             cfg.warm_pool_size = v.clone();
@@ -275,9 +390,8 @@ impl RelayConfig {
             cfg.selfheal_min_uptime_ms = v.clone();
         }
         if let Some(v) = map.get("SELFHEAL_DEGRADE") {
-            cfg.selfheal_degrade = v != "0" && v.to_lowercase() != "false";
+            cfg.selfheal_degrade = parse_bool(v);
         }
-
         cfg
     }
 
@@ -288,32 +402,88 @@ impl RelayConfig {
         }
     }
 
-    pub fn save_to_file(&self, path: &Path, lines_json_path: &Path) -> Result<(), String> {
+    pub fn save_to_file(
+        &self,
+        path: &Path,
+        lines_json_path: &Path,
+        users_json_path: &Path,
+    ) -> Result<(), String> {
         let config_url = self.effective_config_url(lines_json_path);
         let mut out = String::new();
-        out.push_str("# Managed by Free Home Line Manager\n");
+        out.push_str("# Managed by Free Home Line Manager v0.6.0\n");
         out.push_str(&format!("PORT={}\n", self.port.trim()));
-        out.push_str(&format!("LOCAL_HTTP_PORT={}\n", self.local_http_port.trim()));
-        out.push_str(&format!("LOCAL_SOCKS_PORT={}\n", self.local_socks_port.trim()));
-        out.push_str(&format!("ALLOW_LAN={}\n", if self.allow_lan { 1 } else { 0 }));
+        out.push_str(&format!(
+            "LOCAL_HTTP_PORT={}\n",
+            self.local_http_port.trim()
+        ));
+        out.push_str(&format!(
+            "LOCAL_SOCKS_PORT={}\n",
+            self.local_socks_port.trim()
+        ));
+        out.push_str(&format!(
+            "ALLOW_LAN={}\n",
+            if self.allow_lan { 1 } else { 0 }
+        ));
+        out.push_str(&format!(
+            "BLOCK_PRIVATE_EGRESS={}\n",
+            if self.block_private_egress { 1 } else { 0 }
+        ));
         if !self.active_line.trim().is_empty() {
             out.push_str(&format!("ACTIVE_LINE={}\n", self.active_line.trim()));
+        }
+        if !self.proxy_user.trim().is_empty() {
+            out.push_str(&format!("PROXY_USER={}\n", self.proxy_user.trim()));
+            out.push_str(&format!("PROXY_PASS={}\n", self.proxy_pass));
+        }
+        if !self.public_host.trim().is_empty() {
+            out.push_str(&format!("PUBLIC_HOST={}\n", self.public_host.trim()));
+        }
+        out.push_str(&format!("USERS_FILE={}\n", users_json_path.display()));
+        if !self.tunnel_hub_url.trim().is_empty() {
+            out.push_str(&format!("TUNNEL_HUB_URL={}\n", self.tunnel_hub_url.trim()));
+        }
+        if !self.tunnel_secret.trim().is_empty() {
+            out.push_str(&format!("TUNNEL_SECRET={}\n", self.tunnel_secret.trim()));
+        }
+        if !self.tunnel_agent_id.trim().is_empty() {
+            out.push_str(&format!(
+                "TUNNEL_AGENT_ID={}\n",
+                self.tunnel_agent_id.trim()
+            ));
+        }
+        if !self.admin_token.trim().is_empty() {
+            out.push_str(&format!("ADMIN_TOKEN={}\n", self.admin_token.trim()));
         }
         out.push_str(&format!("CONFIG_URL={config_url}\n"));
         if !self.config_token.trim().is_empty() {
             out.push_str(&format!("CONFIG_TOKEN={}\n", self.config_token.trim()));
         }
         out.push_str("\n# Hedged dialing & warm TLS pool\n");
-        out.push_str(&format!("DIAL_TIMEOUT_MS={}\n", self.dial_timeout_ms.trim()));
-        out.push_str(&format!("DIAL_RACE={}\n", if self.dial_race { 1 } else { 0 }));
+        out.push_str(&format!(
+            "DIAL_TIMEOUT_MS={}\n",
+            self.dial_timeout_ms.trim()
+        ));
+        out.push_str(&format!(
+            "DIAL_RACE={}\n",
+            if self.dial_race { 1 } else { 0 }
+        ));
         out.push_str(&format!("DIAL_RACE_MAX={}\n", self.dial_race_max.trim()));
         out.push_str(&format!("DIAL_HEDGE_MS={}\n", self.dial_hedge_ms.trim()));
-        out.push_str(&format!("WARM_POOL={}\n", if self.warm_pool { 1 } else { 0 }));
+        out.push_str(&format!(
+            "WARM_POOL={}\n",
+            if self.warm_pool { 1 } else { 0 }
+        ));
         out.push_str(&format!("WARM_POOL_SIZE={}\n", self.warm_pool_size.trim()));
-        out.push_str(&format!("WARM_MAX_AGE_MS={}\n", self.warm_max_age_ms.trim()));
+        out.push_str(&format!(
+            "WARM_MAX_AGE_MS={}\n",
+            self.warm_max_age_ms.trim()
+        ));
         out.push_str("\n# Self-heal watchdog & idle probe\n");
         out.push_str(&format!("SELFPROBE_MS={}\n", self.selfprobe_ms.trim()));
-        out.push_str(&format!("SELFPROBE_TARGET={}\n", self.selfprobe_target.trim()));
+        out.push_str(&format!(
+            "SELFPROBE_TARGET={}\n",
+            self.selfprobe_target.trim()
+        ));
         out.push_str(&format!(
             "SELFHEAL_FAIL_THRESHOLD={}\n",
             self.selfheal_fail_threshold.trim()
@@ -330,7 +500,11 @@ impl RelayConfig {
         fs::write(path, out).map_err(|e| format!("Failed to write {}: {e}", path.display()))
     }
 
-    pub fn to_server_settings(&self, lines_json_path: &Path) -> Arc<Settings> {
+    pub fn to_server_settings(
+        &self,
+        lines_json_path: &Path,
+        users_json_path: &Path,
+    ) -> Arc<Settings> {
         let config_url = self.effective_config_url(lines_json_path);
         let config_host = Url::parse(&config_url).ok().and_then(|u| {
             u.host_str().map(|h| match u.port() {
@@ -344,9 +518,19 @@ impl RelayConfig {
             local_http_port: self.local_http_port.trim().parse().unwrap_or(10809),
             local_socks_port: self.local_socks_port.trim().parse().unwrap_or(10808),
             allow_lan: self.allow_lan,
+            block_private_egress: self.block_private_egress,
             active_line: self.active_line.trim().to_string(),
             proxy_user: self.proxy_user.trim().to_string(),
             proxy_pass: self.proxy_pass.clone(),
+            users_file: users_json_path.display().to_string(),
+            tunnel_hub_url: self.tunnel_hub_url.trim().to_string(),
+            tunnel_secret: self.tunnel_secret.trim().to_string(),
+            tunnel_agent_id: if self.tunnel_agent_id.trim().is_empty() {
+                "home-main".to_string()
+            } else {
+                self.tunnel_agent_id.trim().to_string()
+            },
+            admin_token: self.admin_token.trim().to_string(),
             config_url,
             config_host,
             config_token: self.config_token.trim().to_string(),
@@ -364,26 +548,22 @@ impl RelayConfig {
                 .parse()
                 .unwrap_or(300_000),
             selfheal_degrade: self.selfheal_degrade,
-            degrade_w1_ms: 8 * 60 * 1000,
-            degrade_w1_min: 10,
-            degrade_w1_rate: 0.10,
-            degrade_w2_ms: 20 * 60 * 1000,
-            degrade_w2_min: 15,
-            degrade_w2_rate: 0.30,
-            degrade_w2_span_ms: 15 * 60 * 1000,
-            degrade_slow_ms: 3000,
-            degrade_slow_share: 0.75,
             dial_race: self.dial_race,
-            dial_race_max: self.dial_race_max.trim().parse::<usize>().unwrap_or(3).max(1),
+            dial_race_max: self
+                .dial_race_max
+                .trim()
+                .parse::<usize>()
+                .unwrap_or(3)
+                .max(1),
             dial_hedge_ms: self.dial_hedge_ms.trim().parse().unwrap_or(500),
             warm_pool: self.warm_pool,
             warm_pool_size: self.warm_pool_size.trim().parse().unwrap_or(2),
             warm_max_age_ms: self.warm_max_age_ms.trim().parse().unwrap_or(60_000),
+            ..Default::default()
         })
     }
 }
 
-/// Resolve the portable folder where relay.env and lines.json live (next to the EXE).
 pub fn resolve_root_dir() -> PathBuf {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

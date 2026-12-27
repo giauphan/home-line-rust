@@ -1,63 +1,108 @@
-name: Build Portable Releases (Single Windows EXE + Linux Static)
+name: Build & Verify Portable Releases (Windows Single-EXE + Linux Static amd64/arm64)
 
 on:
   push:
+    branches:
+      - main
     tags:
       - "v*"
+  pull_request:
+    branches:
+      - main
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/v') }}
 
 jobs:
+  verify:
+    name: Lint & E2E Loopback Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Strict Clippy (-D warnings)
+        run: cargo clippy -p relay-entry-rs --all-targets --locked -- -D warnings
+      - name: Run Unit & Reverse-Tunnel E2E Suite
+        run: cargo test -p relay-entry-rs --all-targets --locked
+
   build:
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-musl
+            archive: relay-entry-rs-linux-amd64.tar.gz
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: relay-entry-rs-linux-arm64.tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
+            archive: FreeHomeLine-Windows-x64.exe
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+          components: clippy
 
       - name: Install musl tools (Linux)
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
-      - name: Build static Linux binary (headless)
+      - name: Build static Linux binary (headless gateway + hub + agent)
         if: runner.os == 'Linux'
         env:
+          TARGET: ${{ matrix.target }}
           CC_x86_64_unknown_linux_musl: musl-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p relay-entry-rs
+          CC_aarch64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target "${TARGET}" -p relay-entry-rs
 
-      - name: Build single-EXE Windows Desktop App (embedded relay + UI)
+      - name: Verify & Build single-EXE Windows Desktop App (embedded gateway + UI)
         if: runner.os == 'Windows'
-        run: cargo build --release --target ${{ matrix.target }} -p relay-manager
+        env:
+          TARGET: ${{ matrix.target }}
+        shell: pwsh
+        run: |
+          cargo clippy -p relay-manager --all-targets --locked -- -D warnings
+          cargo build --release --locked --target "$env:TARGET" -p relay-manager
 
       - name: Package portable bundle (Linux)
         if: runner.os == 'Linux'
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
         run: |
           mkdir -p bundle/bin bundle/scripts
-          cp target/${{ matrix.target }}/release/relay-entry-rs bundle/bin/
-          cp relay.env.example README.md bundle/
+          cp "target/${TARGET}/release/relay-entry-rs" bundle/bin/
+          cp relay.env.example users.json.example README.md bundle/
           cp scripts/setup-linux.sh scripts/uninstall-linux.sh bundle/scripts/
-          tar -czf relay-entry-rs-linux-amd64.tar.gz -C bundle .
+          tar -czf "${ARCHIVE}" -C bundle .
 
       - name: Package single Windows EXE
         if: runner.os == 'Windows'
+        env:
+          TARGET: ${{ matrix.target }}
         shell: pwsh
         run: |
-          Copy-Item target\${{ matrix.target }}\release\relay-manager.exe FreeHomeLine-Windows-x64.exe -Force
+          Copy-Item "target\$env:TARGET\release\relay-manager.exe" FreeHomeLine-Windows-x64.exe -Force
 
       - uses: actions/upload-artifact@v4
         with:
-          name: FreeHomeLine-${{ runner.os }}
+          name: FreeHomeLine-${{ matrix.target }}
           path: |
             relay-entry-rs-*.tar.gz
             FreeHomeLine-Windows-x64.exe
@@ -66,15 +111,19 @@ jobs:
     needs: build
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: release-artifacts
 
-      - name: Collect release files
+      - name: Collect release files & generate SHA256SUMS.txt
         run: |
           mkdir -p release-files
           find release-artifacts -type f \( -name "*.exe" -o -name "*.tar.gz" \) -exec cp {} release-files/ \;
+          (cd release-files && sha256sum * > SHA256SUMS.txt)
+          cat release-files/SHA256SUMS.txt
           ls -lh release-files/
 
       - name: Publish GitHub Release

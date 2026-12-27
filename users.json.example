@@ -1,0 +1,26 @@
+{
+  "users": [
+    {
+      "username": "tool_colab",
+      "password": "CHANGE_ME_COLAB_TOKEN_2026",
+      "enabled": true,
+      "max_conns": 128,
+      "quota_bytes": 0,
+      "rate_limit_kbps": 0,
+      "expires_at": null,
+      "allowed_routes": [],
+      "note": "Google Colab / Playwright / Camoufox automation"
+    },
+    {
+      "username": "friend_nam",
+      "password": "CHANGE_ME_FRIEND_TOKEN_2026",
+      "enabled": true,
+      "max_conns": 32,
+      "quota_bytes": 21474836480,
+      "rate_limit_kbps": 2560,
+      "expires_at": null,
+      "allowed_routes": ["home", "direct"],
+      "note": "20 GiB quota, 20 Mbps speed cap so family internet never lags"
+    }
+  ]
+}

@@ -8,7 +8,7 @@ const MAX_LOG_LINES: usize = 600;
 pub type LogBuffer = Arc<Mutex<VecDeque<String>>>;
 
 pub fn push_log(logs: &LogBuffer, line: impl Into<String>) {
-    let mut guard = logs.lock().unwrap();
+    let mut guard = logs.lock().unwrap_or_else(|e| e.into_inner());
     guard.push_back(line.into());
     while guard.len() > MAX_LOG_LINES {
         guard.pop_front();

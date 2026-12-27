@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use std::sync::Arc;
 
 use relay_entry_rs::config::{load_dotenv, Settings};
