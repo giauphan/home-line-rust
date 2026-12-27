@@ -8,9 +8,10 @@ use crate::i18n::tr;
 use crate::process::push_log;
 use crate::updater::{ReleaseInfo, CURRENT_VERSION};
 use crate::win_shell::{
-    create_desktop_shortcut, has_start_menu_shortcut, install_to_local_appdata_and_pin,
-    is_autostart_enabled, open_start_menu_folder, pin_current_to_start_menu,
-    remove_all_windows_integrations, set_autostart_minimized,
+    cleanup_tray_icon, create_desktop_shortcut, has_start_menu_shortcut,
+    install_to_local_appdata_and_pin, is_autostart_enabled, open_start_menu_folder,
+    pin_current_to_start_menu, remove_all_windows_integrations, set_autostart_minimized,
+    spawn_installed_exe,
 };
 use crate::ManagerApp;
 
@@ -140,7 +141,15 @@ impl ManagerApp {
                     if ui.add(install_btn).clicked() {
                         self.save_all();
                         match install_to_local_appdata_and_pin(&self.root_dir, true) {
-                            Ok(dest) => {
+                            Ok((dest, switched_exe)) => {
+                                if let Some(dest_exe) = switched_exe {
+                                    self.relay.stop();
+                                    cleanup_tray_icon();
+                                    win_hwnd_ffi::release_single_instance();
+                                    if spawn_installed_exe(&dest_exe, &dest).is_ok() {
+                                        std::process::exit(0);
+                                    }
+                                }
                                 self.win_autostart_enabled = is_autostart_enabled();
                                 self.win_start_menu_pinned = has_start_menu_shortcut();
                                 let msg = format!(

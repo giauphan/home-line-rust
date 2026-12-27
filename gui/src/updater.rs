@@ -182,7 +182,10 @@ pub fn download_and_apply_update(info: &ReleaseInfo) -> Result<PathBuf, String> 
         return Err(format!("Failed installing new EXE: {e}"));
     }
 
+    win_hwnd_ffi::release_single_instance();
+
     let mut cmd = Command::new(&current_exe);
+    cmd.arg("--relaunch-wait");
     if let Some(dir) = current_exe.parent() {
         cmd.current_dir(dir);
     }

@@ -23,14 +23,15 @@ use crate::env_store::{
     EditableLine, EditableUser, RelayConfig,
 };
 use crate::i18n::{tr, Lang};
-use crate::process::{open_folder, push_log, LogBuffer};
+use crate::process::{open_folder, push_log, EmbeddedRelay, LogBuffer};
 use crate::updater::{
     check_latest_release, cleanup_old_binary, download_and_apply_update, ReleaseInfo,
     CURRENT_VERSION, DEFAULT_REPO,
 };
 use crate::win_shell::{
-    build_app_icon_rgba, cleanup_tray_icon, has_start_menu_shortcut, is_autostart_enabled,
-    parse_cli_mode, CliLaunchMode, TrayAction, TrayController, ICON_DIM,
+    build_app_icon_rgba, cleanup_tray_icon, has_relaunch_wait_flag, has_start_menu_shortcut,
+    is_autostart_enabled, parse_cli_mode, reclaim_legacy_instance_if_port_busy, CliLaunchMode,
+    TrayAction, TrayController, ICON_DIM,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,112 +51,6 @@ pub(crate) struct AsyncStatus {
     pub(crate) action_msg: String,
     pub(crate) update_status: String,
     pub(crate) available_update: Option<ReleaseInfo>,
-}
-
-struct RelayRuntimeCore {
-    rt: Option<tokio::runtime::Runtime>,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-}
-
-#[derive(Clone)]
-pub(crate) struct EmbeddedRelay {
-    core: Arc<Mutex<RelayRuntimeCore>>,
-    running: Arc<AtomicBool>,
-    active_line: Arc<RwLock<String>>,
-    logs: LogBuffer,
-}
-
-impl EmbeddedRelay {
-    fn new(logs: LogBuffer) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .worker_threads(2)
-            .build()
-            .ok();
-        if rt.is_none() {
-            push_log(&logs, "[err] failed to initialize Tokio async runtime");
-        }
-        Self {
-            core: Arc::new(Mutex::new(RelayRuntimeCore {
-                rt,
-                shutdown_tx: None,
-            })),
-            running: Arc::new(AtomicBool::new(false)),
-            active_line: Arc::new(RwLock::new(String::new())),
-            logs,
-        }
-    }
-
-    pub(crate) fn is_running(&self) -> bool {
-        self.running.load(Ordering::Relaxed)
-    }
-
-    pub(crate) fn start(&self, settings: Arc<relay_entry_rs::config::Settings>) {
-        if self.running.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        let mut guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.rt.is_none() {
-            self.running.store(false, Ordering::SeqCst);
-            push_log(&self.logs, "[err] runtime unavailable");
-            return;
-        }
-        let (tx, rx) = oneshot::channel::<()>();
-        guard.shutdown_tx = Some(tx);
-        let Some(ref rt) = guard.rt else {
-            return;
-        };
-
-        let running = self.running.clone();
-        let active_line = self.active_line.clone();
-        let logs = self.logs.clone();
-        let port = settings.port;
-        let http_p = settings.local_http_port;
-        let socks_p = settings.local_socks_port;
-        let initial_line = settings.active_line.clone();
-
-        push_log(
-            &logs,
-            format!(
-                "[gateway] starting HTTP:{http_p} SOCKS5:{socks_p} Main/Hub:{port} (LAN_SSRF_GUARD={})",
-                settings.block_private_egress
-            ),
-        );
-
-        rt.spawn(async move {
-            *active_line.write().await = initial_line;
-            let res = relay_entry_rs::run_server(settings, active_line, false, rx).await;
-            running.store(false, Ordering::SeqCst);
-            match res {
-                Ok(()) => push_log(&logs, "[gateway] stopped cleanly"),
-                Err(e) => push_log(&logs, format!("[err] {e}")),
-            }
-        });
-    }
-
-    pub(crate) fn set_active_line(&self, id: String) {
-        let guard = self.core.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(ref rt) = guard.rt {
-            let active = self.active_line.clone();
-            rt.spawn(async move {
-                *active.write().await = id;
-            });
-        }
-    }
-
-    pub(crate) fn stop(&self) {
-        let tx_opt = self
-            .core
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shutdown_tx
-            .take();
-        if let Some(tx) = tx_opt {
-            let _ = tx.send(());
-            self.running.store(false, Ordering::SeqCst);
-            push_log(&self.logs, "[gateway] stop requested");
-        }
-    }
 }
 
 pub(crate) struct ManagerApp {
@@ -195,12 +90,23 @@ impl ManagerApp {
         let lines = load_local_lines(&lines_path);
         let users = load_editable_users(&users_path);
 
+        let async_state = Arc::new(Mutex::new(AsyncStatus::default()));
         let logs: LogBuffer = Arc::new(Mutex::new(std::collections::VecDeque::with_capacity(600)));
         push_log(
             &logs,
             format!("[manager] portable folder: {}", root_dir.display()),
         );
-        let relay = EmbeddedRelay::new(logs.clone());
+
+        let state_for_err = async_state.clone();
+        let relay = EmbeddedRelay::new(
+            logs.clone(),
+            Arc::new(move |err_msg| {
+                state_for_err
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .action_msg = err_msg;
+            }),
+        );
         let initial_settings = cfg.to_server_settings(&lines_path, &users_path);
         let latest_settings = Arc::new(Mutex::new(initial_settings));
 
@@ -230,6 +136,26 @@ impl ManagerApp {
             }),
         );
 
+        let wake_queue = tray.action_queue();
+        let wake_hidden = window_hidden.clone();
+        let wake_ctx = cc.egui_ctx.clone();
+        let wake_logs = logs.clone();
+        win_hwnd_ffi::spawn_wakeup_listener(Arc::new(move || {
+            if let Some(hwnd) = main_hwnd {
+                win_hwnd_ffi::show_and_focus_hwnd(hwnd);
+            }
+            wake_hidden.store(false, Ordering::SeqCst);
+            wake_queue
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push_back(TrayAction::ShowWindow);
+            push_log(
+                &wake_logs,
+                "[desktop] single-instance wakeup: focused existing window",
+            );
+            wake_ctx.request_repaint();
+        }));
+
         let mut app = Self {
             root_dir,
             env_path,
@@ -244,7 +170,7 @@ impl ManagerApp {
             relay,
             latest_settings,
             logs,
-            async_state: Arc::new(Mutex::new(AsyncStatus::default())),
+            async_state,
             update_repo: DEFAULT_REPO.to_string(),
             update_busy: Arc::new(AtomicBool::new(false)),
             confirm_clean: false,
@@ -257,9 +183,14 @@ impl ManagerApp {
         };
 
         if app.cfg.auto_start_relay || start_hidden {
-            let settings = app
-                .cfg
-                .to_server_settings(&app.lines_path, &app.users_path);
+            let port_num = app.cfg.port.trim().parse::<u16>().unwrap_or(3000);
+            if reclaim_legacy_instance_if_port_busy(port_num) {
+                push_log(
+                    &app.logs,
+                    "[desktop] closed legacy background FreeHomeLine instance holding port",
+                );
+            }
+            let settings = app.cfg.to_server_settings(&app.lines_path, &app.users_path);
             *app.latest_settings
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = settings.clone();
@@ -296,6 +227,7 @@ impl ManagerApp {
         self.force_quit = true;
         self.relay.stop();
         cleanup_tray_icon();
+        win_hwnd_ffi::release_single_instance();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
     }
 
@@ -341,6 +273,8 @@ impl ManagerApp {
 
     pub(crate) fn start_relay(&mut self) {
         self.save_all();
+        let port_num = self.cfg.port.trim().parse::<u16>().unwrap_or(3000);
+        let _ = reclaim_legacy_instance_if_port_busy(port_num);
         let settings = self
             .cfg
             .to_server_settings(&self.lines_path, &self.users_path);
@@ -517,7 +451,7 @@ impl ManagerApp {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .update_status = format!("Upgraded to {tag}! Restarting...");
-                    thread::sleep(Duration::from_millis(150));
+                    thread::sleep(Duration::from_millis(100));
                     std::process::exit(0);
                 }
                 Err(e) => {
@@ -537,6 +471,7 @@ impl Drop for ManagerApp {
     fn drop(&mut self) {
         self.relay.stop();
         cleanup_tray_icon();
+        win_hwnd_ffi::release_single_instance();
     }
 }
 
@@ -739,6 +674,8 @@ fn run_headless_daemon() {
 }
 
 fn main() -> eframe::Result<()> {
+    win_hwnd_ffi::init_windows_app_id();
+
     let args: Vec<String> = std::env::args().collect();
     let mode = parse_cli_mode(&args);
     if mode == CliLaunchMode::HeadlessDaemon {
@@ -747,6 +684,17 @@ fn main() -> eframe::Result<()> {
     }
 
     let start_hidden = mode == CliLaunchMode::MinimizedToTray;
+    let wait_ms = if has_relaunch_wait_flag(&args) {
+        4000
+    } else {
+        0
+    };
+    if win_hwnd_ffi::acquire_single_instance(!start_hidden, wait_ms)
+        == win_hwnd_ffi::InstanceAcquireResult::SecondarySignaledExisting
+    {
+        return Ok(());
+    }
+
     let icon = egui::IconData {
         rgba: build_app_icon_rgba(),
         width: ICON_DIM,
