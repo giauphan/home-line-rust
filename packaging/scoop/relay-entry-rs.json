@@ -1,25 +1,20 @@
 {
-    "version": "0.1.0",
-    "description": "Portable Rust VLESS-over-WS relay entry for free-home-line (no Docker)",
-    "homepage": "https://github.com/YOUR_USER/relay-entry-rs",
+    "version": "0.6.0",
+    "description": "Zero-trust Home Residential Proxy & CGNAT Reverse-Tunnel Gateway (HTTP/SOCKS5/VLESS, Multi-Friend Quotas, Anti-SSRF LAN Guard)",
+    "homepage": "https://github.com/giauphan/home-line-rust",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/YOUR_USER/relay-entry-rs/releases/download/v0.1.0/relay-entry-rs-windows-amd64.zip",
-            "hash": "REPLACE_WITH_SHA256_AFTER_RELEASE"
+            "url": "https://github.com/giauphan/home-line-rust/releases/download/v0.6.0/FreeHomeLine-Windows-x64.exe",
+            "hash": "SEE_SHA256SUMS_TXT_IN_GITHUB_RELEASE"
         }
     },
     "bin": [
-        "bin\\relay-entry-rs.exe"
+        "FreeHomeLine-Windows-x64.exe"
     ],
     "persist": [
-        "relay.env"
-    ],
-    "post_install": [
-        "if (-not (Test-Path \"$persist_dir\\relay.env\")) { Copy-Item \"$dir\\relay.env.example\" \"$persist_dir\\relay.env\" }",
-        "Write-Host \"Edit $persist_dir\\relay.env (set CONFIG_URL), then run: relay-entry-rs\""
-    ],
-    "notes": [
-        "Clean remove everything (including config): scoop uninstall relay-entry-rs --purge"
+        "relay.env",
+        "users.json",
+        "lines.json"
     ]
 }

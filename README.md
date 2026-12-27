@@ -1,43 +1,71 @@
-# Free Home Line (Single Windows EXE + Direct Home IP / URnetwork HTTP & SOCKS5 Proxy + Auth + In-App Updater)
+# Free Home Line v0.6.0 — Home Residential Proxy & CGNAT Reverse-Tunnel Gateway
 
-Rust residential/home proxy & VLESS-over-WebSocket relay packaged as a **single self-contained Windows desktop app (`FreeHomeLine-Windows-x64.exe`)** and **static Linux server binary (`relay-entry-rs`)**.
+Zero-trust Rust residential/home proxy & multiplexed CGNAT reverse-tunnel gateway packaged as a **single self-contained Windows desktop app (`FreeHomeLine-Windows-x64.exe`)** and **static Linux binaries (`relay-entry-rs` amd64 & arm64)**.
 
-Turn your own **home fiber IP (`Direct` mode)** or **URnetwork residential exits** into standard commercial-style **HTTP (`10809`)** and **SOCKS5 (`10808`)** proxies with `user:pass` authentication — ready for `curl -x`, Chrome, anti-detect browsers, and automation tools without Docker, v2rayN, or FlClash.
+Safely expose your **home fiber IP (Viettel / VNPT / FPT / global ISPs)** to external automation tools (**Google Colab, Camoufox, Playwright, scrapers**) and **friends** as standard **HTTP (`10809`)** and **SOCKS5 (`10808`)** proxies — **without router port forwarding, without `frp`, without Docker, and without exposing your `192.168.x.x` Home LAN**.
 
-## Highlights (v0.5.0)
-- **Direct (Home IP) Mode + 1-Click Exit Switching:**
-  - Switch live between **`direct` (your own home fiber IP)** and any **URnetwork residential line** on the Dashboard without restarting.
-- **Commercial-Grade Proxy Authentication (`PROXY_USER` & `PROXY_PASS`):**
-  - Full **HTTP Basic Auth (`407 Proxy Authentication Required`)** and **SOCKS5 RFC 1929 Username/Password Auth** for safe public exposure via Router Port Forwarding + Cloudflare DNS (`DNS Only` grey cloud) or `frp` VPS reverse tunnel.
-  - **Per-Connection Line Override:** Authenticate as `<user>-<line_id>:<pass>` (e.g., `user1-direct:pass` or `user1-line-1:pass`) to target a specific exit through the same port.
-- **Public Host / Domain Copy Links:**
-  - Set `PUBLIC_HOST` (e.g., `proxy.yourdomain.com` or your VPS IP) in Settings to copy ready-to-share `http://user:pass@proxy.yourdomain.com:10809` and `curl.exe -x ...` commands in 1 click.
-- **Ready-to-Use `frp` Reverse Tunnel Templates (for CGNAT):**
-  - Includes `packaging/frp/frps.toml.example` (Linux VPS) and `packaging/frp/frpc.toml.example` (Home Windows PC) to expose your home IP behind CGNAT with zero router configuration.
-- **1-Click In-App Upgrade (Zero Data Loss):**
-  - Auto-checks GitHub Releases and swaps only `FreeHomeLine-Windows-x64.exe` in place while preserving `lines.json` and `relay.env` 100%.
-- **Bilingual EN / VI Desktop UI & Clean Portable Storage:**
-  - Zero Docker, zero Registry keys, zero AppData files. Only `relay.env` and `lines.json` are stored next to the EXE.
+## What's New in v0.6.0
+- **Built-in CGNAT Reverse Tunnel (`VPS Hub` <-> `Home Agent`, Zero-Router / Zero-FRP):**
+  - Run the exact same binary on a public VPS (`TUNNEL_SECRET=...`) and on your Home PC (`TUNNEL_HUB_URL=ws://YOUR_VPS_IP:3000/_tunnel/ws` or `wss://...`).
+  - Multiplexes concurrent TCP streams over an outbound WebSocket connection with bounded backpressure, RTT heartbeat telemetry, auto-reconnect, and multi-home agent routing (`home`, `agent:home-viettel`, `agent:home-fpt`).
+- **Zero-Trust Home LAN Anti-SSRF Firewall (`BLOCK_PRIVATE_EGRESS=1` On by Default):**
+  - DNS-pinning outbound dialer blocks loopback (`127.0.0.0/8`, `::1`), Home LAN RFC1918 (`192.168.0.0/16`, `10.0.0.0/8`, `172.16.0.0/12`), ISP CGNAT (`100.64.0.0/10`), Link-Local/Cloud Metadata (`169.254.0.0/16`, `fe80::/10`), IPv4-mapped IPv6 (`::ffff:192.168.1.1`), NAT64, and DNS-rebinding attacks.
+  - Blocks SMTP spam & SMB ports (`25, 135, 137, 138, 139, 445, 465, 587, 2525`) by default to protect your residential IP reputation.
+- **Multi-Friend & Tool Accounts (`users.json` + GUI Tab + Admin API):**
+  - Isolate every friend and automation tool with dedicated `username:password` (constant-time verified), `max_conns`, `quota_bytes` (live mid-stream cutoff), `rate_limit_kbps` (bandwidth shaping so home gaming/streaming never lags), `expires_at`, and `allowed_routes`.
+  - Built-in sliding-window **Per-IP Fail2Ban Jail** (`AUTH_MAX_FAILURES=8`, `AUTH_BAN_SECS=300`) stops internet password scanners automatically.
+- **Elite Anonymity & Flexible Username Routing Suffixes:**
+  - Strips `Proxy-*`, `Via`, `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, and custom hop-by-hop headers.
+  - Per-request routing via username suffixes:
+    - `user:pass` -> default active route
+    - `user-home:pass` -> route via connected Home Reverse-Tunnel Agent
+    - `user-agent-hcm1:pass` -> target a specific Home Agent `hcm1`
+    - `user-direct:pass` -> direct local egress
+    - `user-sid-browser42:pass` -> deterministic sticky session across agents/lines
+- **Control-Plane Admin & Telemetry API (`X-Admin-Token`):**
+  - `GET /healthz` (public liveness)
+  - `GET /_admin/stats` (per-friend bandwidth, active connections, connected Home Agents & RTT, banned IPs)
+  - `GET / POST /_admin/users`, `DELETE /_admin/users/{username}`, `POST /_admin/users/{username}/reset-quota`, `POST /_admin/switch-line`
 
-## Quick Test with `curl`
+## Topology Quick Start (Bypassing CGNAT for Tools & Friends)
+
+### 1. On Your Public Linux VPS (Hub)
 ```bash
-# HTTP proxy (with auth)
-curl -x http://user1:pass123@proxy.yourdomain.com:10809 https://api.bringyour.com/my-ip-info
-
-# SOCKS5 proxy with remote DNS (with auth)
-curl -x socks5h://user1:pass123@proxy.yourdomain.com:10808 https://api.bringyour.com/my-ip-info
-
-# Override exit line per request via username
-curl -x http://user1-direct:pass123@proxy.yourdomain.com:10809 https://api.bringyour.com/my-ip-info
+export PORT=3000
+export LOCAL_HTTP_PORT=10809
+export LOCAL_SOCKS_PORT=10808
+export ALLOW_LAN=1
+export ACTIVE_LINE=home
+export TUNNEL_SECRET="replace-with-strong-32char-secret"
+export ADMIN_TOKEN="replace-with-strong-admin-token"
+export USERS_FILE="./users.json"
+./relay-entry-rs
 ```
 
-## Build & Auto-Publish via GitHub Actions CD
-Push a version tag (e.g. `v0.5.0`) to automatically build and publish a GitHub Release with:
-- **`FreeHomeLine-Windows-x64.exe`** (single-EXE Windows desktop app — existing v0.4.0+ users can click **Upgrade** in-app)
-- **`relay-entry-rs-linux-amd64.tar.gz`** (static headless Linux binary for VPS)
+### 2. On Your Home Windows PC or Linux Mini-PC (Behind CGNAT)
+Open **`FreeHomeLine-Windows-x64.exe`** -> **Settings (`Cài Đặt & Tunnel`)** (or set in `relay.env`):
+- **VPS Hub WS URL (`TUNNEL_HUB_URL`)**: `ws://YOUR_VPS_IP:3000/_tunnel/ws` (or `wss://tunnel.yourdomain.com/_tunnel/ws` behind TLS/Cloudflare)
+- **Tunnel Shared Secret (`TUNNEL_SECRET`)**: same secret as VPS
+- **Home Agent ID (`TUNNEL_AGENT_ID`)**: `home-main`
+- **Protect Home LAN (`BLOCK_PRIVATE_EGRESS`)**: Enabled (`1`)
+- Click **Start Gateway** — your home fiber IP is now live through your VPS with zero router configuration!
 
-## Local Build
+### 3. Test from Colab, Automation Tools, or Friend's Browser
 ```bash
+# HTTP / HTTPS Proxy
+curl -x http://friend_nam:TOKEN@YOUR_VPS_IP:10809 https://api.ipify.org?format=json
+
+# SOCKS5 with Remote DNS (zero local DNS leak)
+curl -x socks5h://tool_colab:TOKEN@YOUR_VPS_IP:10808 https://api.ipify.org?format=json
+
+# Live Admin Telemetry & Dynamic Friend Account Provisioning
+curl -H "X-Admin-Token: $ADMIN_TOKEN" http://127.0.0.1:3000/_admin/stats
+```
+
+## Local Build & Test
+```bash
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 cargo build --release -p relay-entry-rs
 cargo build --release -p relay-manager
 ```

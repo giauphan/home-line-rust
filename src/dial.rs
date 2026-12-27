@@ -232,7 +232,10 @@ impl Dialer {
         }
     }
 
-    pub fn spawn_self_probe(self: &Arc<Self>, lines: LineMap) -> Option<tokio::task::JoinHandle<()>> {
+    pub fn spawn_self_probe(
+        self: &Arc<Self>,
+        lines: LineMap,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         if self.settings.selfprobe_ms == 0 {
             return None;
         }

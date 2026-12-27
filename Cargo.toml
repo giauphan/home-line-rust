@@ -5,9 +5,9 @@ resolver = "2"
 
 [package]
 name = "relay-entry-rs"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-description = "Rust home/residential proxy & VLESS-over-WS relay with Direct Home IP mode, HTTP/SOCKS5 Basic Auth, hedged dialing, warm TLS pool, and self-heal watchdog"
+description = "Zero-trust Home Residential Proxy & CGNAT Reverse-Tunnel Gateway (HTTP/SOCKS5/VLESS, Multi-Friend Quotas & Rate-Limits, Anti-SSRF LAN Guard, Admin API)"
 
 [dependencies]
 axum = { version = "0.8", features = ["ws"] }
@@ -19,6 +19,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+tokio-tungstenite = { version = "0.29", default-features = false }
 webpki-roots = "0.26"
 
 [profile.release]

@@ -11,9 +11,11 @@ pub const DEFAULT_REPO: &str = "giauphan/home-line-rust";
 #[derive(Debug, Clone)]
 pub struct ReleaseInfo {
     pub tag_name: String,
+    #[allow(dead_code)]
     pub version: String,
     pub download_url: String,
     pub asset_name: String,
+    #[allow(dead_code)]
     pub html_url: String,
 }
 
@@ -32,8 +34,6 @@ struct GithubAsset {
     browser_download_url: String,
 }
 
-/// Remove leftover `.old` / `.new` binary files from a previous in-place upgrade.
-/// Never touches `lines.json` or `relay.env`.
 pub fn cleanup_old_binary() {
     if let Ok(exe) = std::env::current_exe() {
         let old_path = append_suffix(&exe, ".old");
@@ -94,12 +94,8 @@ pub fn check_latest_release(repo: &str) -> Result<Option<ReleaseInfo>, String> {
         return Ok(None);
     }
 
-    let asset = pick_asset(&rel.assets).ok_or_else(|| {
-        format!(
-            "Release {} has no compatible binary asset",
-            rel.tag_name
-        )
-    })?;
+    let asset = pick_asset(&rel.assets)
+        .ok_or_else(|| format!("Release {} has no compatible binary asset", rel.tag_name))?;
 
     Ok(Some(ReleaseInfo {
         version: rel.tag_name.trim_start_matches('v').to_string(),
@@ -131,8 +127,6 @@ fn pick_asset(assets: &[GithubAsset]) -> Option<&GithubAsset> {
     }
 }
 
-/// Downloads the new executable next to the current binary, swaps it in place
-/// without touching `lines.json` or `relay.env`, and launches the new executable.
 pub fn download_and_apply_update(info: &ReleaseInfo) -> Result<PathBuf, String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Cannot locate current EXE: {e}"))?;
@@ -170,7 +164,8 @@ pub fn download_and_apply_update(info: &ReleaseInfo) -> Result<PathBuf, String> 
         return Err("Downloaded file is not a valid Windows EXE (missing MZ header)".to_string());
     }
 
-    fs::write(&new_path, &bytes).map_err(|e| format!("Failed writing {}: {e}", new_path.display()))?;
+    fs::write(&new_path, &bytes)
+        .map_err(|e| format!("Failed writing {}: {e}", new_path.display()))?;
 
     #[cfg(unix)]
     {
@@ -178,13 +173,11 @@ pub fn download_and_apply_update(info: &ReleaseInfo) -> Result<PathBuf, String> 
         let _ = fs::set_permissions(&new_path, fs::Permissions::from_mode(0o755));
     }
 
-    // Remove any stale .old file, rename running EXE -> .old, move .new -> current EXE.
     let _ = fs::remove_file(&old_path);
     fs::rename(&current_exe, &old_path)
         .map_err(|e| format!("Failed moving current EXE aside: {e}"))?;
 
     if let Err(e) = fs::rename(&new_path, &current_exe) {
-        // Roll back so the user is never left without an executable.
         let _ = fs::rename(&old_path, &current_exe);
         return Err(format!("Failed installing new EXE: {e}"));
     }

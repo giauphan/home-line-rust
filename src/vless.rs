@@ -8,6 +8,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::config::Line;
 use crate::dial::Dialer;
+use crate::security::constant_time_eq;
 
 const MAX_HEADER_BUF: usize = 65_536;
 const READ_BUF_SIZE: usize = 32 * 1024;
@@ -36,7 +37,7 @@ fn parse_vless_header(buf: &[u8], expected_uuid: &[u8; 16]) -> ParseState {
     if buf[0] != 0 {
         return ParseState::Invalid;
     }
-    if &buf[1..17] != expected_uuid {
+    if !constant_time_eq(&buf[1..17], expected_uuid) {
         return ParseState::Invalid;
     }
     let addon_len = buf[17] as usize;
@@ -50,6 +51,9 @@ fn parse_vless_header(buf: &[u8], expected_uuid: &[u8; 16]) -> ParseState {
         return ParseState::Invalid;
     }
     let port = u16::from_be_bytes([buf[base + 1], buf[base + 2]]);
+    if port == 0 {
+        return ParseState::Invalid;
+    }
     let addr_type = buf[base + 3];
 
     match addr_type {
@@ -75,6 +79,9 @@ fn parse_vless_header(buf: &[u8], expected_uuid: &[u8; 16]) -> ParseState {
                 return ParseState::NeedMore;
             }
             let len = buf[base + 4] as usize;
+            if len == 0 {
+                return ParseState::Invalid;
+            }
             if buf.len() < base + 5 + len {
                 return ParseState::NeedMore;
             }
@@ -147,7 +154,11 @@ pub async fn handle_socket(ws: WebSocket, line: Arc<Line>, dialer: Arc<Dialer>) 
     println!("dial ok {}", line.id);
 
     // Send VLESS response header [version=0, addon_len=0]
-    if ws_tx.send(Message::Binary(vec![0, 0].into())).await.is_err() {
+    if ws_tx
+        .send(Message::Binary(vec![0, 0].into()))
+        .await
+        .is_err()
+    {
         return;
     }
     if !dial_ok.rest.is_empty()

@@ -11,17 +11,18 @@ use tokio_rustls::TlsConnector;
 
 use crate::config::{Line, Settings};
 
-pub fn build_tls_connector() -> TlsConnector {
+#[allow(deprecated)]
+pub fn build_tls_connector() -> Result<TlsConnector, String> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
     let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("valid TLS protocol versions")
+    .map_err(|e| format!("invalid TLS protocol versions: {e}"))?
     .with_root_certificates(roots)
     .with_no_client_auth();
-    TlsConnector::from(Arc::new(cfg))
+    Ok(TlsConnector::from(Arc::new(cfg)))
 }
 
 pub async fn connect_tls(
@@ -87,7 +88,7 @@ impl WarmPool {
         let now = Instant::now();
         let chosen = {
             let mut st = self.state.lock().await;
-            let pool = st.pools.entry(key.clone()).or_default();
+            let pool = st.pools.entry(key).or_default();
             let mut found = None;
             while let Some(entry) = pool.pop() {
                 if now.duration_since(entry.born_at) <= self.max_age {
