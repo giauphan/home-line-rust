@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod env_store;
+mod hub_sync;
 mod i18n;
 mod process;
 mod tabs;
@@ -9,6 +10,7 @@ mod tabs_system;
 mod updater;
 mod win_shell;
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -22,6 +24,7 @@ use crate::env_store::{
     load_editable_users, load_local_lines, resolve_root_dir, save_editable_users, save_local_lines,
     EditableLine, EditableUser, RelayConfig,
 };
+use crate::hub_sync::RemoteTenantStats;
 use crate::i18n::{tr, Lang};
 use crate::process::{open_folder, push_log, EmbeddedRelay, LogBuffer};
 use crate::updater::{
@@ -51,6 +54,9 @@ pub(crate) struct AsyncStatus {
     pub(crate) action_msg: String,
     pub(crate) update_status: String,
     pub(crate) available_update: Option<ReleaseInfo>,
+    pub(crate) hub_status: String,
+    pub(crate) remote_tenants: HashMap<String, RemoteTenantStats>,
+    pub(crate) incoming_hub_tenants: Vec<RemoteTenantStats>,
 }
 
 pub(crate) struct ManagerApp {
@@ -61,6 +67,7 @@ pub(crate) struct ManagerApp {
     pub(crate) cfg: RelayConfig,
     pub(crate) lines: Vec<EditableLine>,
     pub(crate) users: Vec<EditableUser>,
+    pub(crate) pending_hub_deletes: Vec<String>,
     pub(crate) lang: Lang,
     pub(crate) show_token: bool,
     pub(crate) tab: Tab,
@@ -70,6 +77,7 @@ pub(crate) struct ManagerApp {
     pub(crate) async_state: Arc<Mutex<AsyncStatus>>,
     pub(crate) update_repo: String,
     pub(crate) update_busy: Arc<AtomicBool>,
+    pub(crate) hub_sync_busy: Arc<AtomicBool>,
     pub(crate) confirm_clean: bool,
     pub(crate) tray: TrayController,
     pub(crate) main_hwnd: Option<isize>,
@@ -164,6 +172,7 @@ impl ManagerApp {
             cfg,
             lines,
             users,
+            pending_hub_deletes: Vec::new(),
             lang: Lang::Vi,
             show_token: false,
             tab: Tab::Dashboard,
@@ -173,6 +182,7 @@ impl ManagerApp {
             async_state,
             update_repo: DEFAULT_REPO.to_string(),
             update_busy: Arc::new(AtomicBool::new(false)),
+            hub_sync_busy: Arc::new(AtomicBool::new(false)),
             confirm_clean: false,
             tray,
             main_hwnd,
@@ -201,6 +211,9 @@ impl ManagerApp {
                 &app.logs,
                 "[tray] launched silently in Windows System Tray (--minimized)",
             );
+        }
+        if !app.cfg.admin_token.trim().is_empty() && app.cfg.effective_hub_admin_base().is_some() {
+            app.trigger_hub_pull();
         }
         app.tray
             .sync_status(app.relay.is_running(), app.lang == Lang::Vi);
@@ -295,7 +308,7 @@ impl ManagerApp {
         } else if let Some(u) = self
             .users
             .iter()
-            .find(|u| u.enabled && !u.username.trim().is_empty())
+            .find(|u| u.enabled && !u.username.trim().is_empty() && !u.password.is_empty())
         {
             (u.username.trim().to_string(), u.password.clone())
         } else {

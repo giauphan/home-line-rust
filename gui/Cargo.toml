@@ -1,9 +1,9 @@
 [package]
 name = "relay-manager"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 build = "build.rs"
-description = "Self-contained single-EXE Windows desktop proxy & CGNAT reverse-tunnel gateway manager (Single-Instance Desktop App, System Tray background mode, Windows Auto-Start, Start Menu Pinning, Multi-Friend Quotas, Anti-SSRF LAN Guard & in-app updater)"
+description = "Self-contained single-EXE Windows desktop proxy & CGNAT reverse-tunnel gateway manager (Cloud VPS Hub Friend Sync, 1-Click Friend Link Sharing, Single-Instance Desktop App, System Tray, Auto-Start & Start Menu Pinning)"
 
 [dependencies]
 eframe = "0.29"

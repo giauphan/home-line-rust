@@ -3,12 +3,12 @@ use std::time::Duration;
 use eframe::egui;
 
 use crate::env_store::{
-    generate_short_token, generate_uuid_v4, load_editable_users, load_local_lines, ConfigMode,
-    EditableLine, EditableUser, RelayConfig,
+    generate_uuid_v4, load_editable_users, load_local_lines, ConfigMode, EditableLine, RelayConfig,
 };
+use crate::hub_sync::build_friend_share_card;
 use crate::i18n::tr;
 use crate::win_shell::{pin_current_to_start_menu, set_autostart_minimized};
-use crate::ManagerApp;
+use crate::{ManagerApp, Tab};
 
 impl ManagerApp {
     pub(crate) fn render_dashboard(&mut self, ui: &mut egui::Ui, is_running: bool) {
@@ -105,63 +105,115 @@ impl ManagerApp {
                 st.action_msg.clone(),
             )
         };
-        let host_disp = if !self.cfg.public_host.trim().is_empty() {
-            self.cfg.public_host.trim()
-        } else if self.cfg.allow_lan {
+
+        let local_host = if self.cfg.allow_lan {
             "0.0.0.0"
         } else {
             "127.0.0.1"
         };
-        let auth_prefix = if !self.cfg.proxy_user.trim().is_empty() {
-            format!("{}:{}@", self.cfg.proxy_user.trim(), self.cfg.proxy_pass)
+        let (cred_user, cred_pass) = if !self.cfg.proxy_user.trim().is_empty() {
+            (
+                self.cfg.proxy_user.trim().to_string(),
+                self.cfg.proxy_pass.clone(),
+            )
         } else if let Some(first_u) = self
             .users
             .iter()
-            .find(|u| u.enabled && !u.username.trim().is_empty())
+            .find(|u| u.enabled && !u.username.trim().is_empty() && !u.password.is_empty())
         {
-            format!("{}:{}@", first_u.username.trim(), first_u.password)
+            (
+                first_u.username.trim().to_string(),
+                first_u.password.clone(),
+            )
+        } else {
+            (String::new(), String::new())
+        };
+        let auth_prefix = if !cred_user.is_empty() && !cred_pass.is_empty() {
+            format!("{cred_user}:{cred_pass}@")
         } else {
             String::new()
         };
-        let http_addr = format!(
-            "http://{auth_prefix}{host_disp}:{}",
+
+        let local_http_addr = format!(
+            "http://{auth_prefix}{local_host}:{}",
             self.cfg.local_http_port.trim()
         );
-        let socks_addr = format!(
-            "socks5h://{auth_prefix}{host_disp}:{}",
+        let local_socks_addr = format!(
+            "socks5h://{auth_prefix}{local_host}:{}",
             self.cfg.local_socks_port.trim()
         );
-        let curl_host = if !self.cfg.public_host.trim().is_empty() {
-            self.cfg.public_host.trim()
-        } else {
-            "127.0.0.1"
-        };
-        let curl_cmd = format!(
-            "curl.exe -x \"http://{auth_prefix}{curl_host}:{}\" https://api.bringyour.com/my-ip-info",
+        let local_curl_cmd = format!(
+            "curl.exe -x \"http://{auth_prefix}127.0.0.1:{}\" https://api.bringyour.com/my-ip-info",
             self.cfg.local_http_port.trim()
         );
+
+        let pub_host_opt = self.cfg.effective_public_host();
+        let pub_http_p = self.cfg.effective_public_http_port().to_string();
+        let pub_socks_p = self.cfg.effective_public_socks_port().to_string();
+
+        let mut switch_to_friends = false;
 
         egui::Grid::new("dash_grid")
             .num_columns(2)
             .spacing([16.0, 6.0])
             .show(ui, |ui| {
+                if let Some(ref pub_host) = pub_host_opt {
+                    let pub_http = format!("http://{auth_prefix}{pub_host}:{pub_http_p}");
+                    let pub_socks = format!("socks5h://{auth_prefix}{pub_host}:{pub_socks_p}");
+                    let pub_curl = format!("curl -x \"{pub_http}\" https://api.ipify.org");
+
+                    ui.strong(s.lbl_public_share_row);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(46, 204, 113),
+                            egui::RichText::new(&pub_http).monospace(),
+                        );
+                        if ui.small_button("Copy HTTP").clicked() {
+                            ui.ctx().copy_text(pub_http.clone());
+                            self.set_action_msg("Đã copy link HTTP Public gửi bạn bè");
+                        }
+                        if ui.small_button("Copy SOCKS5").clicked() {
+                            ui.ctx().copy_text(pub_socks);
+                            self.set_action_msg("Đã copy link SOCKS5 Public gửi bạn bè");
+                        }
+                        if ui.small_button(s.btn_copy_share_card).clicked() {
+                            let card = build_friend_share_card(
+                                &cred_user,
+                                &cred_pass,
+                                pub_host,
+                                &pub_http_p,
+                                &pub_socks_p,
+                            );
+                            ui.ctx().copy_text(card);
+                            self.set_action_msg("Đã copy trọn bộ tin nhắn proxy gửi bạn bè");
+                        }
+                        if ui.small_button(s.btn_copy_curl).clicked() {
+                            ui.ctx().copy_text(pub_curl);
+                        }
+                        if ui.small_button(s.btn_manage_friends).clicked() {
+                            switch_to_friends = true;
+                        }
+                    });
+                    ui.end_row();
+                }
+
                 ui.strong(s.lbl_http_proxy);
                 ui.horizontal(|ui| {
-                    ui.monospace(&http_addr);
+                    ui.monospace(&local_http_addr);
                     if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(http_addr.clone());
+                        ui.ctx().copy_text(local_http_addr.clone());
                     }
                     if ui.small_button(s.btn_copy_curl).clicked() {
-                        ui.ctx().copy_text(curl_cmd.clone());
+                        ui.ctx().copy_text(local_curl_cmd.clone());
                     }
                 });
                 ui.end_row();
 
                 ui.strong(s.lbl_socks_proxy);
                 ui.horizontal(|ui| {
-                    ui.monospace(&socks_addr);
+                    ui.monospace(&local_socks_addr);
                     if ui.small_button("Copy").clicked() {
-                        ui.ctx().copy_text(socks_addr.clone());
+                        ui.ctx().copy_text(local_socks_addr.clone());
                     }
                 });
                 ui.end_row();
@@ -200,7 +252,12 @@ impl ManagerApp {
                 ui.end_row();
 
                 ui.strong(s.lbl_users_count);
-                ui.label(format!("{}", self.users.len()));
+                ui.horizontal(|ui| {
+                    ui.label(format!("{}", self.users.len()));
+                    if ui.small_button(s.btn_manage_friends).clicked() {
+                        switch_to_friends = true;
+                    }
+                });
                 ui.end_row();
 
                 ui.strong(s.lbl_lines_count);
@@ -219,6 +276,10 @@ impl ManagerApp {
                 ui.monospace(self.root_dir.display().to_string());
                 ui.end_row();
             });
+
+        if switch_to_friends {
+            self.tab = Tab::Users;
+        }
 
         if !action_msg.is_empty() {
             ui.add_space(6.0);
@@ -270,94 +331,6 @@ impl ManagerApp {
                             }
                         });
                 });
-        }
-    }
-
-    pub(crate) fn render_users(&mut self, ui: &mut egui::Ui) {
-        let s = tr(self.lang);
-        ui.horizontal(|ui| {
-            ui.heading(s.users_heading);
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(s.btn_save_users).clicked() {
-                    self.save_all();
-                }
-                if ui.button(s.btn_add_user).clicked() {
-                    self.users
-                        .push(EditableUser::new_default(self.users.len() + 1));
-                }
-            });
-        });
-        ui.label(egui::RichText::new(s.users_subtitle).weak().small());
-        ui.add_space(6.0);
-
-        if self.users.is_empty() {
-            ui.label(s.no_users_hint);
-            return;
-        }
-
-        let host_for_copy = if !self.cfg.public_host.trim().is_empty() {
-            self.cfg.public_host.trim().to_string()
-        } else {
-            "127.0.0.1".to_string()
-        };
-        let http_p = self.cfg.local_http_port.trim().to_string();
-        let socks_p = self.cfg.local_socks_port.trim().to_string();
-
-        let mut delete_idx: Option<usize> = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for (idx, item) in self.users.iter_mut().enumerate() {
-                ui.group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut item.enabled, "");
-                        ui.label(s.col_user);
-                        ui.add(egui::TextEdit::singleline(&mut item.username).desired_width(110.0));
-                        ui.label(s.col_pass);
-                        ui.add(egui::TextEdit::singleline(&mut item.password).desired_width(140.0));
-                        if ui.small_button(s.btn_gen_pass).clicked() {
-                            item.password = generate_short_token();
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(s.btn_delete).clicked() {
-                                delete_idx = Some(idx);
-                            }
-                            if ui.small_button("SOCKS5").clicked() {
-                                let url = format!(
-                                    "socks5h://{}:{}@{host_for_copy}:{socks_p}",
-                                    item.username.trim(),
-                                    item.password
-                                );
-                                ui.ctx().copy_text(url);
-                            }
-                            if ui.small_button("HTTP").clicked() {
-                                let url = format!(
-                                    "http://{}:{}@{host_for_copy}:{http_p}",
-                                    item.username.trim(),
-                                    item.password
-                                );
-                                ui.ctx().copy_text(url);
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label(s.col_max_conns);
-                        ui.add(egui::TextEdit::singleline(&mut item.max_conns).desired_width(55.0));
-                        ui.label(s.col_quota_gb);
-                        ui.add(egui::TextEdit::singleline(&mut item.quota_gb).desired_width(60.0));
-                        ui.label(s.col_speed_kbps);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut item.rate_limit_kbps)
-                                .desired_width(70.0),
-                        );
-                        ui.label(s.col_note);
-                        ui.add(egui::TextEdit::singleline(&mut item.note).desired_width(180.0));
-                    });
-                });
-                ui.add_space(4.0);
-            }
-        });
-
-        if let Some(i) = delete_idx {
-            self.users.remove(i);
         }
     }
 
@@ -435,6 +408,8 @@ impl ManagerApp {
         ui.heading(s.config_heading);
         ui.add_space(4.0);
 
+        let derived_host = self.cfg.effective_public_host().unwrap_or_default();
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.group(|ui| {
                 ui.strong(s.sec_core);
@@ -487,9 +462,28 @@ impl ManagerApp {
                         ui.label(s.lbl_public_host);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cfg.public_host)
-                                .hint_text("e.g. proxy.yourdomain.com or VPS IP")
+                                .hint_text(if derived_host.is_empty() {
+                                    "e.g. home.yourdomain.com or VPS IP"
+                                } else {
+                                    &derived_host
+                                })
                                 .desired_width(280.0),
                         );
+                        ui.end_row();
+
+                        ui.label(s.lbl_public_ports);
+                        ui.horizontal(|ui| {
+                            ui.label("HTTP:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.public_http_port)
+                                    .desired_width(70.0),
+                            );
+                            ui.label("SOCKS5:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.cfg.public_socks_port)
+                                    .desired_width(70.0),
+                            );
+                        });
                         ui.end_row();
 
                         ui.label(s.lbl_port);
@@ -500,7 +494,7 @@ impl ManagerApp {
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cfg.admin_token)
                                 .password(!self.show_token)
-                                .hint_text("Optional token for /_admin/* API")
+                                .hint_text("VPS X-Admin-Token for syncing friend accounts")
                                 .desired_width(280.0),
                         );
                         ui.end_row();
@@ -518,7 +512,7 @@ impl ManagerApp {
                         ui.label(s.lbl_tunnel_url);
                         ui.add(
                             egui::TextEdit::singleline(&mut self.cfg.tunnel_hub_url)
-                                .hint_text("ws://YOUR_VPS_IP:3000/_tunnel/ws or wss://...")
+                                .hint_text("ws://YOUR_VPS_IP:23000/_tunnel/ws or wss://...")
                                 .desired_width(360.0),
                         );
                         ui.end_row();

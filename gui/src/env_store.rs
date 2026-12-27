@@ -64,7 +64,7 @@ impl EditableUser {
             username: format!("friend{index}"),
             password: generate_short_token(),
             enabled: true,
-            max_conns: "32".to_string(),
+            max_conns: "16".to_string(),
             quota_gb: "10".to_string(),
             rate_limit_kbps: "2048".to_string(),
             note: "Friend / Tool".to_string(),
@@ -130,7 +130,7 @@ pub fn save_editable_users(path: &Path, list: &[EditableUser]) -> Result<(), Str
 
 pub fn generate_short_token() -> String {
     let u = generate_uuid_v4();
-    u.chars().filter(|c| *c != '-').take(16).collect()
+    u.chars().filter(|c| *c != '-').take(18).collect()
 }
 
 pub fn generate_uuid_v4() -> String {
@@ -220,6 +220,25 @@ pub fn save_local_lines(path: &Path, list: &[EditableLine]) -> Result<(), String
     fs::write(path, json).map_err(|e| format!("Failed to write {}: {e}", path.display()))
 }
 
+pub fn derive_hub_host_and_admin_base(tunnel_hub_url: &str) -> Option<(String, String)> {
+    let trimmed = tunnel_hub_url.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
+    let host = parsed.host_str()?.to_string();
+    let http_scheme = match parsed.scheme() {
+        "ws" | "http" => "http",
+        "wss" | "https" => "https",
+        _ => return None,
+    };
+    let admin_base = match parsed.port() {
+        Some(p) => format!("{http_scheme}://{host}:{p}"),
+        None => format!("{http_scheme}://{host}"),
+    };
+    Some((host, admin_base))
+}
+
 #[derive(Debug, Clone)]
 pub struct RelayConfig {
     pub mode: ConfigMode,
@@ -234,6 +253,8 @@ pub struct RelayConfig {
     pub proxy_user: String,
     pub proxy_pass: String,
     pub public_host: String,
+    pub public_http_port: String,
+    pub public_socks_port: String,
     pub tunnel_hub_url: String,
     pub tunnel_secret: String,
     pub tunnel_agent_id: String,
@@ -269,6 +290,8 @@ impl Default for RelayConfig {
             proxy_user: String::new(),
             proxy_pass: String::new(),
             public_host: String::new(),
+            public_http_port: "20809".to_string(),
+            public_socks_port: "20808".to_string(),
             tunnel_hub_url: String::new(),
             tunnel_secret: String::new(),
             tunnel_agent_id: "home-main".to_string(),
@@ -292,6 +315,36 @@ impl Default for RelayConfig {
 }
 
 impl RelayConfig {
+    pub fn effective_public_host(&self) -> Option<String> {
+        let explicit = self.public_host.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+        derive_hub_host_and_admin_base(&self.tunnel_hub_url).map(|(host, _)| host)
+    }
+
+    pub fn effective_hub_admin_base(&self) -> Option<String> {
+        derive_hub_host_and_admin_base(&self.tunnel_hub_url).map(|(_, base)| base)
+    }
+
+    pub fn effective_public_http_port(&self) -> &str {
+        let p = self.public_http_port.trim();
+        if p.is_empty() {
+            "20809"
+        } else {
+            p
+        }
+    }
+
+    pub fn effective_public_socks_port(&self) -> &str {
+        let p = self.public_socks_port.trim();
+        if p.is_empty() {
+            "20808"
+        } else {
+            p
+        }
+    }
+
     pub fn load_from_file(path: &Path) -> Self {
         let mut cfg = Self::default();
         let Ok(content) = fs::read_to_string(path) else {
@@ -344,6 +397,12 @@ impl RelayConfig {
         }
         if let Some(v) = map.get("PUBLIC_HOST") {
             cfg.public_host = v.clone();
+        }
+        if let Some(v) = map.get("PUBLIC_HTTP_PORT") {
+            cfg.public_http_port = v.clone();
+        }
+        if let Some(v) = map.get("PUBLIC_SOCKS_PORT") {
+            cfg.public_socks_port = v.clone();
         }
         if let Some(v) = map.get("TUNNEL_HUB_URL") {
             cfg.tunnel_hub_url = v.clone();
@@ -461,6 +520,14 @@ impl RelayConfig {
         if !self.public_host.trim().is_empty() {
             out.push_str(&format!("PUBLIC_HOST={}\n", self.public_host.trim()));
         }
+        out.push_str(&format!(
+            "PUBLIC_HTTP_PORT={}\n",
+            self.effective_public_http_port()
+        ));
+        out.push_str(&format!(
+            "PUBLIC_SOCKS_PORT={}\n",
+            self.effective_public_socks_port()
+        ));
         out.push_str(&format!("USERS_FILE={}\n", users_json_path.display()));
         if !self.tunnel_hub_url.trim().is_empty() {
             out.push_str(&format!("TUNNEL_HUB_URL={}\n", self.tunnel_hub_url.trim()));
@@ -603,28 +670,55 @@ pub fn resolve_root_dir() -> PathBuf {
 
 #[cfg(test)]
 mod tests {
-    use super::{generate_uuid_v4, load_local_lines, save_local_lines, EditableLine, RelayConfig};
+    use super::{
+        derive_hub_host_and_admin_base, generate_uuid_v4, load_local_lines, save_local_lines,
+        EditableLine, RelayConfig,
+    };
 
     #[test]
-    fn test_relay_config_v070_tray_and_autostart_roundtrip() {
+    fn test_relay_config_v072_public_ports_and_hub_url_derivation() {
+        assert_eq!(
+            derive_hub_host_and_admin_base("ws://137.131.29.170:23000/_tunnel/ws"),
+            Some((
+                "137.131.29.170".to_string(),
+                "http://137.131.29.170:23000".to_string()
+            ))
+        );
+        assert_eq!(
+            derive_hub_host_and_admin_base("wss://proxy.example.com/_tunnel/ws"),
+            Some((
+                "proxy.example.com".to_string(),
+                "https://proxy.example.com".to_string()
+            ))
+        );
+
         let dir = std::env::temp_dir().join(format!("homeline_test_{}", generate_uuid_v4()));
         let _ = std::fs::create_dir_all(&dir);
         let env_p = dir.join("relay.env");
         let lines_p = dir.join("lines.json");
         let users_p = dir.join("users.json");
 
-        let mut cfg = RelayConfig::default();
-        assert!(cfg.auto_start_relay);
-        assert!(cfg.close_to_tray);
-
-        cfg.auto_start_relay = false;
-        cfg.close_to_tray = true;
+        let mut cfg = RelayConfig {
+            tunnel_hub_url: "ws://137.131.29.170:23000/_tunnel/ws".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            cfg.effective_public_host().as_deref(),
+            Some("137.131.29.170")
+        );
+        cfg.public_host = "home.genrostore.com".to_string();
+        assert_eq!(
+            cfg.effective_public_host().as_deref(),
+            Some("home.genrostore.com")
+        );
+        cfg.public_http_port = "20809".to_string();
+        cfg.public_socks_port = "20808".to_string();
         cfg.save_to_file(&env_p, &lines_p, &users_p)
             .expect("save env");
 
         let loaded = RelayConfig::load_from_file(&env_p);
-        assert!(!loaded.auto_start_relay);
-        assert!(loaded.close_to_tray);
+        assert_eq!(loaded.public_http_port, "20809");
+        assert_eq!(loaded.public_socks_port, "20808");
 
         let empty_line = EditableLine::new_default(1);
         let mut valid_line = EditableLine::new_default(2);

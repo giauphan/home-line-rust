@@ -1,6 +1,6 @@
 [package]
 name = "win-hwnd-ffi"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Minimal Win32 Single-Instance Mutex, AppUserModelID & HWND foreground focus FFI shim for Free Home Line"
 
