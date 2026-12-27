@@ -5,7 +5,7 @@ resolver = "2"
 
 [package]
 name = "relay-entry-rs"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2021"
 description = "Zero-trust Home Residential Proxy & CGNAT Reverse-Tunnel Gateway (HTTP/SOCKS5/VLESS, Multi-Friend Quotas & Rate-Limits, Anti-SSRF LAN Guard, Admin API)"
 

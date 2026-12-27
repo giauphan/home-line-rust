@@ -1,11 +1,11 @@
 {
-    "version": "0.7.1",
-    "description": "Zero-trust Home Residential Proxy & CGNAT Reverse-Tunnel Gateway (Single-Instance Desktop App, System Tray Background Mode, Start Menu Pinning, HTTP/SOCKS5/VLESS, Multi-Friend Quotas, Anti-SSRF LAN Guard)",
+    "version": "0.7.2",
+    "description": "Zero-trust Home Residential Proxy & CGNAT Reverse-Tunnel Gateway (Cloud VPS Hub Friend Sync, 1-Click Friend Link Sharing, Single-Instance Desktop App, System Tray, Start Menu Pinning)",
     "homepage": "https://github.com/giauphan/home-line-rust",
     "license": "MIT",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/giauphan/home-line-rust/releases/download/v0.7.1/FreeHomeLine-Windows-x64.exe",
+            "url": "https://github.com/giauphan/home-line-rust/releases/download/v0.7.2/FreeHomeLine-Windows-x64.exe",
             "hash": "SEE_SHA256SUMS_TXT_IN_GITHUB_RELEASE"
         }
     },
