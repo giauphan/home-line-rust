@@ -3368,7 +3368,7 @@ dependencies = [
 
 [[package]]
 name = "relay-entry-rs"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "axum",
  "bytes",
@@ -3385,7 +3385,7 @@ dependencies = [
 
 [[package]]
 name = "relay-manager"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "eframe",
  "egui",
@@ -4779,7 +4779,7 @@ checksum = "72069c3113ab32ab29e5584db3c6ec55d416895e60715417b5b883a357c3e471"
 
 [[package]]
 name = "win-hwnd-ffi"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "raw-window-handle",
  "windows-sys 0.59.0",

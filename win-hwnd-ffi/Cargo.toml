@@ -1,11 +1,17 @@
 [package]
 name = "win-hwnd-ffi"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
-description = "Minimal Win32 HWND visibility & foreground focus FFI shim for Free Home Line System Tray restore"
+description = "Minimal Win32 Single-Instance Mutex, AppUserModelID & HWND foreground focus FFI shim for Free Home Line"
 
 [dependencies]
 raw-window-handle = "0.6"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }

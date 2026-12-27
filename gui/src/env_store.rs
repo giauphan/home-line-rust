@@ -422,7 +422,10 @@ impl RelayConfig {
     ) -> Result<(), String> {
         let config_url = self.effective_config_url(lines_json_path);
         let mut out = String::new();
-        out.push_str("# Managed by Free Home Line Manager v0.7.0\n");
+        out.push_str(&format!(
+            "# Managed by Free Home Line Manager v{}\n",
+            env!("CARGO_PKG_VERSION")
+        ));
         out.push_str(&format!("PORT={}\n", self.port.trim()));
         out.push_str(&format!(
             "LOCAL_HTTP_PORT={}\n",

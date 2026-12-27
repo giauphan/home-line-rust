@@ -3,10 +3,12 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::env;
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::Command;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -44,6 +46,48 @@ pub fn parse_cli_mode(args: &[String]) -> CliLaunchMode {
         }
     }
     CliLaunchMode::NormalGui
+}
+
+pub fn has_relaunch_wait_flag(args: &[String]) -> bool {
+    args.iter()
+        .skip(1)
+        .any(|a| a.trim().eq_ignore_ascii_case("--relaunch-wait"))
+}
+
+pub fn reclaim_legacy_instance_if_port_busy(port: u16) -> bool {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_err() {
+        return false;
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let my_pid = std::process::id();
+        let pid_filter = format!("PID ne {my_pid}");
+        let mut killed = false;
+        for exe_name in ["FreeHomeLine-Windows-x64.exe", "FreeHomeLine.exe"] {
+            let ok = Command::new("taskkill")
+                .args(["/F", "/FI", &pid_filter, "/IM", exe_name])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map(|o| {
+                    o.status.success() && String::from_utf8_lossy(&o.stdout).contains("SUCCESS")
+                })
+                .unwrap_or(false);
+            if ok {
+                killed = true;
+            }
+        }
+        if killed {
+            std::thread::sleep(Duration::from_millis(320));
+        }
+        killed
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 pub fn build_app_icon_rgba() -> Vec<u8> {
@@ -204,6 +248,7 @@ impl TrayController {
                         }
                         TrayAction::QuitApp => {
                             cleanup_tray_icon();
+                            win_hwnd_ffi::release_single_instance();
                             std::process::exit(0);
                         }
                         TrayAction::ShowWindow => {}
@@ -266,6 +311,10 @@ impl TrayController {
 
     pub fn is_available(&self) -> bool {
         self.available
+    }
+
+    pub fn action_queue(&self) -> Arc<Mutex<VecDeque<TrayAction>>> {
+        self.actions.clone()
     }
 
     pub fn poll_actions(&self) -> Vec<TrayAction> {
@@ -375,8 +424,7 @@ pub fn start_menu_shortcut_path() -> Option<PathBuf> {
 }
 
 pub fn desktop_shortcut_path() -> Option<PathBuf> {
-    env::var_os("USERPROFILE")
-        .map(|p| PathBuf::from(p).join("Desktop").join("Free Home Line.lnk"))
+    env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop").join("Free Home Line.lnk"))
 }
 
 pub fn has_start_menu_shortcut() -> bool {
@@ -389,11 +437,7 @@ fn escape_ps_single_quoted(s: &str) -> String {
 }
 
 #[cfg(windows)]
-fn create_shortcut_lnk(
-    lnk_path: &Path,
-    target_exe: &Path,
-    work_dir: &Path,
-) -> Result<(), String> {
+fn create_shortcut_lnk(lnk_path: &Path, target_exe: &Path, work_dir: &Path) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     if let Some(parent) = lnk_path.parent() {
         let _ = fs::create_dir_all(parent);
@@ -463,7 +507,7 @@ pub fn create_desktop_shortcut(work_dir: &Path) -> Result<PathBuf, String> {
 pub fn install_to_local_appdata_and_pin(
     current_root: &Path,
     enable_autostart: bool,
-) -> Result<PathBuf, String> {
+) -> Result<(PathBuf, Option<PathBuf>), String> {
     #[cfg(windows)]
     {
         let local_app = env::var_os("LOCALAPPDATA")
@@ -474,10 +518,13 @@ pub fn install_to_local_appdata_and_pin(
 
         let current_exe = env::current_exe().map_err(|e| format!("Cannot locate EXE: {e}"))?;
         let dest_exe = dest_dir.join("FreeHomeLine.exe");
-        if current_exe != dest_exe {
+        let switched_exe = if current_exe != dest_exe {
             fs::copy(&current_exe, &dest_exe)
                 .map_err(|e| format!("Failed copying EXE to {}: {e}", dest_exe.display()))?;
-        }
+            Some(dest_exe.clone())
+        } else {
+            None
+        };
         for cfg_name in ["relay.env", "users.json", "lines.json"] {
             let src_f = current_root.join(cfg_name);
             let dst_f = dest_dir.join(cfg_name);
@@ -492,12 +539,29 @@ pub fn install_to_local_appdata_and_pin(
         if enable_autostart {
             let _ = set_autostart_minimized(true, Some(&dest_exe));
         }
-        Ok(dest_dir)
+        Ok((dest_dir, switched_exe))
     }
     #[cfg(not(windows))]
     {
         let _ = (current_root, enable_autostart);
         Err("Local AppData installation is only supported on Windows".to_string())
+    }
+}
+
+pub fn spawn_installed_exe(dest_exe: &Path, dest_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        Command::new(dest_exe)
+            .arg("--relaunch-wait")
+            .current_dir(dest_dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Failed launching {}: {e}", dest_exe.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (dest_exe, dest_dir);
+        Err("Windows only".to_string())
     }
 }
 
@@ -523,10 +587,12 @@ pub fn remove_all_windows_integrations() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_app_icon_rgba, parse_cli_mode, CliLaunchMode, ICON_DIM};
+    use super::{
+        build_app_icon_rgba, has_relaunch_wait_flag, parse_cli_mode, CliLaunchMode, ICON_DIM,
+    };
 
     #[test]
-    fn test_cli_mode_parsing() {
+    fn test_cli_mode_and_relaunch_flags() {
         assert_eq!(
             parse_cli_mode(&["app.exe".to_string()]),
             CliLaunchMode::NormalGui
@@ -540,13 +606,14 @@ mod tests {
             CliLaunchMode::MinimizedToTray
         );
         assert_eq!(
-            parse_cli_mode(&["app.exe".to_string(), "--background".to_string()]),
-            CliLaunchMode::MinimizedToTray
-        );
-        assert_eq!(
             parse_cli_mode(&["app.exe".to_string(), "--headless".to_string()]),
             CliLaunchMode::HeadlessDaemon
         );
+        assert!(!has_relaunch_wait_flag(&["app.exe".to_string()]));
+        assert!(has_relaunch_wait_flag(&[
+            "app.exe".to_string(),
+            "--relaunch-wait".to_string()
+        ]));
     }
 
     #[test]

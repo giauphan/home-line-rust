@@ -1,21 +1,19 @@
-# Free Home Line v0.7.0 — Home Residential Proxy & CGNAT Reverse-Tunnel Gateway
+# Free Home Line v0.7.1 — Home Residential Proxy & CGNAT Reverse-Tunnel Gateway
 
 Zero-trust Rust residential/home proxy & multiplexed CGNAT reverse-tunnel gateway packaged as a **single self-contained Windows desktop app (`FreeHomeLine-Windows-x64.exe`)** and **static Linux binaries (`relay-entry-rs` amd64 & arm64)**.
 
 Safely expose your **home fiber IP (Viettel / VNPT / FPT / global ISPs)** to external automation tools (**Google Colab, Camoufox, Playwright, scrapers**) and **friends** as standard **HTTP (`10809`)** and **SOCKS5 (`10808`)** proxies — **without router port forwarding, without `frp`, without Docker, and without exposing your `192.168.x.x` Home LAN**.
 
-## What's New in v0.7.0
+## What's New in v0.7.1
+- **Native Windows Single-Instance Desktop Lock & Instant Tray Wakeup:**
+  - Enforces a Win32 Named Mutex (`Local\FreeHomeLine.SingleInstance.Mutex.v1`) + Named Auto-Reset Wakeup Event + `AllowSetForegroundWindow` focus handoff + explicit `AppUserModelID` (`FreeHomeLine.Desktop.App`).
+  - Clicking the **Start Menu**, **Taskbar**, **Desktop shortcut**, or `.exe` while Free Home Line is already running (including hidden in the System Tray) **never spawns a duplicate window or port conflict** — it restores and focuses the existing window immediately.
+  - Automatically retires leftover pre-`v0.7.1` background `FreeHomeLine` instances occupying the gateway port on upgrade, and seamlessly hands off execution when installing into `%LOCALAPPDATA%\FreeHomeLine`.
 - **Native Windows System Tray Background Mode (`CLOSE_TO_TRAY=1`):**
   - Clicking `[X]` or **Hide to Tray (`Ẩn Xuống Khay`)** removes the window from the Windows Taskbar completely while keeping the embedded Tokio Gateway & CGNAT Reverse Tunnel running silently in the System Tray.
   - Left-click / double-click the System Tray icon to restore & focus the dashboard instantly, or right-click for **Open / Start Gateway / Stop Gateway / Quit**.
-- **Auto-Start Gateway on Launch & Silent Boot CLI Flags (`--minimized` / `--headless`):**
-  - `AUTO_START_RELAY=1` (on by default): launching `FreeHomeLine-Windows-x64.exe` starts the Gateway & Reverse Tunnel automatically without requiring a manual click.
-  - `--minimized` (or `--tray` / `--background`) boots hidden directly into the System Tray.
-  - `--headless` (or `--service`) runs the pure Tokio daemon without opening any GUI/OpenGL context.
-- **1-Click Windows Startup, Start Menu Pinning & Local AppData Install:**
-  - Toggle **Run with Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` -> `--minimized`)** with zero UAC admin prompt.
-  - 1-click **Add to Start Menu (`Free Home Line.lnk`)**, **Install to Local PC (`%LOCALAPPDATA%\FreeHomeLine`) & Add to Start Menu** (ideal when downloaded into temporary or cloud-drive folders), **Create Desktop Shortcut**, and **1-click Remove Shortcuts & Startup** cleanup.
-  - Embedded procedural `64x64` 32-bit RGBA Home-Tunnel `.ico` resource in `FreeHomeLine-Windows-x64.exe`.
+- **Auto-Start Gateway on Launch, Silent Boot (`--minimized` / `--headless`) & Start Menu Pinning:**
+  - `AUTO_START_RELAY=1` (on by default), 1-click **Run with Windows (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` -> `--minimized`)**, **Install to Local PC (`%LOCALAPPDATA%\FreeHomeLine`) & Add to Start Menu**, and embedded `64x64` 32-bit RGBA `.ico` resource.
 
 ## Core Capabilities (v0.6.0+)
 - **Built-in CGNAT Reverse Tunnel (`VPS Hub` <-> `Home Agent`, Zero-Router / Zero-FRP):**
